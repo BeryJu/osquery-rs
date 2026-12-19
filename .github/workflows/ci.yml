@@ -30,7 +30,7 @@ jobs:
           # target/debug/osquery-sys/{src,build}-<tag>/ -- see cargo_target_dir()
           # in osquery-sys/build.rs.
           path: target/debug/osquery-sys
-          key: osquery-sys-linux-${{ hashFiles('osquery-sys/build.rs') }}
+          key: osquery-sys-linux-${{ hashFiles('osquery-sys/build.rs', 'osquery-sys/patches/**') }}
 
       - name: Build + test inside manylinux2014 (glibc 2.17 floor)
         # GitHub Actions can't run this job's *own* steps (actions/checkout,
@@ -202,7 +202,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: target/debug/osquery-sys
-          key: osquery-sys-linux-arm64-${{ hashFiles('osquery-sys/build.rs') }}
+          key: osquery-sys-linux-arm64-${{ hashFiles('osquery-sys/build.rs', 'osquery-sys/patches/**') }}
 
       - name: Build + test inside manylinux_2_34 (glibc 2.34 floor)
         # Not manylinux2014 like the x86_64 job above: the toolchain's
@@ -245,7 +245,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: target/debug/osquery-sys
-          key: osquery-sys-macos-${{ hashFiles('osquery-sys/build.rs') }}
+          key: osquery-sys-macos-${{ hashFiles('osquery-sys/build.rs', 'osquery-sys/patches/**') }}
 
       - name: cargo build
         # -vv makes Cargo forward build.rs's own captured stdout/stderr live
@@ -317,7 +317,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: target/debug/osquery-sys
-          key: osquery-sys-windows-${{ hashFiles('osquery-sys/build.rs') }}
+          key: osquery-sys-windows-${{ hashFiles('osquery-sys/build.rs', 'osquery-sys/patches/**') }}
 
       - name: cargo build
         # -vv makes Cargo forward build.rs's own captured stdout/stderr live

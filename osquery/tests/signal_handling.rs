@@ -1,7 +1,7 @@
-//! Regression test for the signal-hijacking bug fixed in
-//! `osquery-sys/shim/shim.cpp`: constructing `osquery::Initializer` used to
-//! install raw `signal()`/`sigaction()` handlers for SIGHUP/SIGINT/SIGTERM/
-//! SIGABRT/SIGUSR1 that unconditionally replaced whatever the host process
+//! Regression test for the signal-hijacking bug fixed by osquery-sys's
+//! `patches/0001-init-embedded-mode.patch`: constructing
+//! `osquery::Initializer` used to install raw `signal()` handlers for
+//! SIGTERM/SIGINT/SIGUSR1 that unconditionally replaced whatever the host process
 //! already had installed for those signals -- with no osquery dispatcher
 //! loop ever observing the "shutdown requested" flag its own handler set, so
 //! once installed, the host's own signal handling silently stopped working.
@@ -54,7 +54,6 @@ fn start_preserves_host_signal_handlers() {
         sigusr1_disposition(),
         sentinel_addr,
         "OsqueryInstance::start() overwrote the host's SIGUSR1 handler instead of leaving it \
-         intact -- osquery::Initializer construction/start() must save and restore signal \
-         dispositions for signals it touches (see shim.cpp)"
+         intact -- the shim must pass --embedded (see osquery-sys/patches)"
     );
 }

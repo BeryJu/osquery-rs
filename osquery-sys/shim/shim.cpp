@@ -16,12 +16,8 @@
 #include <thread>
 #include <vector>
 
-#if !defined(_WIN32)
-#include <array>
-#include <signal.h>
-#endif
-
 #include <glog/logging.h>
+#include <osquery/config/config.h>
 #include <osquery/core/flags.h>
 #include <osquery/core/plugins/logger.h>
 #include <osquery/core/sql/query_data.h>
@@ -91,24 +87,33 @@ bool g_owner_shutdown_requested = false;
 // entire lifetime (see osquery/core/system.h), so these must outlive it --
 // static storage duration, not locals of osquery_embed_init.
 //
-// --logger_plugin=rust_bridge selects RustBridgeLoggerPlugin (defined
-// below) as the *only* active logger plugin, so every internal status log
-// (glog's LOG(INFO)/LOG(WARNING)/... calls throughout osquery's own code)
-// gets forwarded through osquery_embed_set_log_callback instead of
-// osquery's default "filesystem" logger plugin, which would otherwise
-// write them to on-disk log files -- another on-disk side effect this
-// embedded, in-process use case doesn't want, same reasoning as
-// --disable_extensions. NOTE: the CLI flag is `logger_plugin`, not
-// `logger` -- "logger" is only the *registry category* name
-// (RegistryFactory::get().getActive("logger") etc.); the actual CLI_FLAG
-// declared in osquery/logger/logger.cpp is `logger_plugin`. Passing
-// `--logger=...` fails at startup with gflags' own
-// "ERROR: unknown command line flag 'logger'".
-int g_argc = 3;
+// Every flag here keeps the embedded runtime from reaching outside the
+// host process:
+// - --embedded: added by patches/0001-init-embedded-mode.patch. No
+//   signal handlers (they'd replace the host's), no ~/.osquery or
+//   predictable /tmp/osquery-<n> home directory, no shell database, and
+//   extensions (and with them the extensions socket) forced off.
+// - --disable_extensions: also set by --embedded; kept so the
+//   no-socket guarantee doesn't hinge on the patch alone.
+// - --flagfile= (empty): any --flagfile argument stops the Initializer
+//   from auto-loading the host's OSQUERY_HOME/osquery.flags.default
+//   (/etc/osquery/ on Linux), which could otherwise point this process at
+//   a TLS config/logger endpoint with the host daemon's enrollment secret.
+// - --config_plugin=rust_bridge: an empty in-memory config (below)
+//   instead of the default filesystem plugin, which would read the host
+//   daemon's /etc/osquery/osquery.conf (options, packs, ATC tables).
+// - --logger_plugin=rust_bridge: status logs go to
+//   osquery_embed_set_log_callback, not on-disk log files. The flag is
+//   `logger_plugin`; "logger" is only the registry category name.
 char g_arg0[] = "osquery_embed";
-char g_arg1[] = "--disable_extensions=true";
-char g_arg2[] = "--logger_plugin=rust_bridge";
-char* g_argv_storage[] = {g_arg0, g_arg1, g_arg2, nullptr};
+char g_arg1[] = "--embedded=true";
+char g_arg2[] = "--disable_extensions=true";
+char g_arg3[] = "--flagfile=";
+char g_arg4[] = "--config_plugin=rust_bridge";
+char g_arg5[] = "--logger_plugin=rust_bridge";
+char* g_argv_storage[] = {
+    g_arg0, g_arg1, g_arg2, g_arg3, g_arg4, g_arg5, nullptr};
+int g_argc = static_cast<int>(std::size(g_argv_storage)) - 1;
 char** g_argv = g_argv_storage;
 
 // Guarded by std::atomic rather than g_mutex: RustBridgeLoggerPlugin::
@@ -165,44 +170,6 @@ void set_error(const std::string& message, char** out_json, size_t* out_len) {
   set_out(json, out_json, out_len);
 }
 
-#if !defined(_WIN32)
-// osquery::Initializer's constructor/start() install raw signal() handlers
-// (SIGTERM/SIGINT/SIGUSR1 as of osquery 5.23, see init.cpp),
-// unconditionally replacing whatever the host process (e.g. Rust/tokio via signal-hook-registry) had
-// installed -- confirmed both by reading this behavior and documented on
-// the Rust side in osquery::instance.rs. In this embedded, no-dispatcher-
-// loop use case, osquery's own replacement handler is never observed by
-// anything (there's no osquery main loop polling a "shutdown requested"
-// flag), so once it's installed, the host process's own SIGINT/SIGTERM
-// handling silently stops working. Save the host's dispositions before
-// Initializer construction and restore them right after, so this embedded
-// init doesn't leave the host process unable to be signaled.
-//
-// Covers every signal number rather than a hand-picked list, so a future
-// osquery version that starts touching another signal can't silently
-// reintroduce this. Numbers sigaction() rejects (SIGKILL/SIGSTOP, glibc's
-// reserved NPTL signals) are skipped on restore.
-struct SavedSignals {
-  std::array<struct sigaction, NSIG> actions{};
-  std::array<bool, NSIG> valid{};
-};
-
-SavedSignals save_signal_dispositions() {
-  SavedSignals saved;
-  for (int sig = 1; sig < NSIG; ++sig) {
-    saved.valid[sig] = sigaction(sig, nullptr, &saved.actions[sig]) == 0;
-  }
-  return saved;
-}
-
-void restore_signal_dispositions(const SavedSignals& saved) {
-  for (int sig = 1; sig < NSIG; ++sig) {
-    if (saved.valid[sig] && sig != SIGKILL && sig != SIGSTOP) {
-      sigaction(sig, &saved.actions[sig], nullptr);
-    }
-  }
-}
-#endif // !defined(_WIN32)
 
 } // namespace
 
@@ -261,6 +228,18 @@ class RustBridgeLoggerPlugin : public LoggerPlugin {
 
 REGISTER(RustBridgeLoggerPlugin, "logger", "rust_bridge");
 
+// Empty, in-memory config so the embedded runtime never adopts the host
+// osqueryd's on-disk config (see g_argv's comment).
+class RustBridgeConfigPlugin : public ConfigPlugin {
+ public:
+  Status genConfig(std::map<std::string, std::string>& config) override {
+    config["rust_bridge"] = "{}";
+    return Status::success();
+  }
+};
+
+REGISTER(RustBridgeConfigPlugin, "config", "rust_bridge");
+
 } // namespace osquery
 
 extern "C" int32_t osquery_embed_init(int argc, char** argv) {
@@ -283,11 +262,6 @@ extern "C" int32_t osquery_embed_init(int argc, char** argv) {
 
   g_owner_thread = std::thread([&init_result_promise]() {
     int32_t result_code = OSQUERY_EMBED_OK;
-#if !defined(_WIN32)
-    // See kGuardedSignals' own doc comment: Initializer construction/start()
-    // below is about to hijack the host process's signal handlers.
-    auto saved_signals = save_signal_dispositions();
-#endif
     try {
       // Belt-and-suspenders #1: set before construction, in case anything
       // during construction (before flag parsing) reads it.
@@ -335,13 +309,6 @@ extern "C" int32_t osquery_embed_init(int argc, char** argv) {
       g_initializer.reset();
       result_code = OSQUERY_EMBED_UNKNOWN;
     }
-
-#if !defined(_WIN32)
-    // Undo whatever signal handlers Initializer construction/start() just
-    // installed, regardless of success/failure -- a partially-constructed
-    // Initializer may still have installed them before an exception unwound.
-    restore_signal_dispositions(saved_signals);
-#endif
 
     init_result_promise.set_value(result_code);
 

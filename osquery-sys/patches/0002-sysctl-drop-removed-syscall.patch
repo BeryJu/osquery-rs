@@ -1,0 +1,32 @@
+diff --git a/osquery/tables/system/linux/sysctl_utils.cpp b/osquery/tables/system/linux/sysctl_utils.cpp
+index 1ff3e0b..fd13a45 100644
+--- a/osquery/tables/system/linux/sysctl_utils.cpp
++++ b/osquery/tables/system/linux/sysctl_utils.cpp
+@@ -70,20 +70,13 @@ void genControlInfo(int* oid,
+                     size_t oid_size,
+                     QueryData& results,
+                     const std::map<std::string, std::string>& config) {
+-  // Get control size
+-  size_t response_size = CTL_MAX_VALUE;
+-  char response[CTL_MAX_VALUE + 1] = {0};
+-  if (sysctl(oid, oid_size, response, &response_size, 0, 0) != 0) {
+-    // Cannot request MIB data.
+-    return;
+-  }
+-
+-  // Data is output, but no way to determine type (long, int, string, struct).
+-  Row r;
+-  r["oid"] = stringFromMIB(oid, oid_size);
+-  r["current_value"] = std::string(response);
+-  r["type"] = "string";
+-  results.push_back(r);
++  // The sysctl(2) syscall was removed from Linux (5.5) and its glibc wrapper
++  // from glibc 2.32; numeric-OID lookups cannot be served. Name lookups
++  // above read /proc/sys instead.
++  (void)oid;
++  (void)oid_size;
++  (void)results;
++  (void)config;
+ }
+ 
+ void genAllControls(QueryData& results,

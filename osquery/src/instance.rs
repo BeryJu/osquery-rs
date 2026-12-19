@@ -9,8 +9,7 @@ use crate::error::OsqueryError;
 use crate::types::QueryResult;
 
 /// Guards against constructing more than one `OsqueryInstance` in this
-/// process, ever. `osquery::Initializer` (the C++ type this wraps) installs
-/// process-wide signal handlers (SIGTERM/SIGINT/SIGUSR1) and relies on
+/// process, ever. `osquery::Initializer` (the C++ type this wraps) relies on
 /// one-shot global state (gflags, google logging); it was not designed to
 /// be constructed and destroyed more than once per process. This flag is
 /// intentionally never reset to `false` after a `shutdown()`/`Drop` --
@@ -22,8 +21,8 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 ///
 /// This is a process-wide singleton, not a per-instance resource: at most
 /// one `OsqueryInstance` may ever be started in a given process (see
-/// `INITIALIZED` above). Starting it installs global signal handlers in the
-/// host process. There is no on-disk Unix socket involved -- the embedded
+/// `INITIALIZED` above). It leaves the host's signal handlers alone (see
+/// osquery-sys's `--embedded` patch). There is no on-disk Unix socket involved -- the embedded
 /// runtime is started with osquery's extensions API disabled, which is what
 /// actually suppresses the socket bind that would otherwise occur.
 pub struct OsqueryInstance {

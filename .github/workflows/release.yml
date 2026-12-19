@@ -33,7 +33,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: target/debug/osquery-sys
-          key: osquery-sys-linux-${{ hashFiles('osquery-sys/build.rs') }}
+          key: osquery-sys-linux-${{ hashFiles('osquery-sys/build.rs', 'osquery-sys/patches/**') }}
 
       - name: Build osquery-sys and stage the prebuilt bundle
         # See ci.yml's Linux job for why this runs via a manual `docker run`
@@ -93,7 +93,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: target/debug/osquery-sys
-          key: osquery-sys-linux-arm64-${{ hashFiles('osquery-sys/build.rs') }}
+          key: osquery-sys-linux-arm64-${{ hashFiles('osquery-sys/build.rs', 'osquery-sys/patches/**') }}
 
       - name: Build osquery-sys and stage the prebuilt bundle
         # manylinux_2_34, not manylinux2014 like the x86_64 job above (see
@@ -145,7 +145,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: target/debug/osquery-sys
-          key: osquery-sys-macos-${{ hashFiles('osquery-sys/build.rs') }}
+          key: osquery-sys-macos-${{ hashFiles('osquery-sys/build.rs', 'osquery-sys/patches/**') }}
 
       - name: Build osquery-sys and stage the prebuilt bundle
         env:
@@ -205,7 +205,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: target/debug/osquery-sys
-          key: osquery-sys-windows-${{ hashFiles('osquery-sys/build.rs') }}
+          key: osquery-sys-windows-${{ hashFiles('osquery-sys/build.rs', 'osquery-sys/patches/**') }}
 
       - name: Build osquery-sys and stage the prebuilt bundle
         env:

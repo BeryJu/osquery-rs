@@ -158,6 +158,30 @@ by default it looks at `/usr/local/osquery-toolchain`
   regardless of when they're fetched, and broke Windows CI outright before
   this was added.
 
+**osquery source patches** (`osquery-sys/patches/`, applied with
+`git apply` by `apply_osquery_patches` in `build.rs` on both the
+from-source and prebuilt paths; idempotent, and a hard error if a patch no
+longer applies after an `OSQUERY_TAG` bump):
+
+- `0001-init-embedded-mode.patch` adds a CLI-only `--embedded` flag, which
+  the shim always passes. It stops `osquery::Initializer` from installing
+  SIGTERM/SIGINT/SIGUSR1 handlers over the host's, and skips `initShell()`
+  (no `~/.osquery` or predictable `/tmp/osquery-<n>` directory, no shell
+  database, extensions forced off).
+- `0002-sysctl-drop-removed-syscall.patch` removes the numeric-OID
+  `sysctl(2)` lookup from the Linux `system_controls` table (syscall gone
+  since Linux 5.5, wrapper gone since glibc 2.32). Name lookups still read
+  `/proc/sys`. This replaces the old link-order-sensitive `sysctl()` stub.
+
+The shim also passes `--flagfile=` (so the host's
+`/etc/osquery/osquery.flags.default` is never auto-loaded) and
+`--config_plugin=rust_bridge` (an empty in-memory config instead of the
+host's `/etc/osquery/osquery.conf`).
+
+Changing a patch changes the osquery build, so it needs new prebuilt
+bundles (a release). CI's native-build cache key hashes
+`osquery-sys/patches/**` along with `build.rs`.
+
 **Known local patches / environment fixes:**
 
 - `boost/mpl/aux_/integral_wrapper.hpp`, inside the cloned osquery source,
@@ -275,8 +299,8 @@ by default it looks at `/usr/local/osquery-toolchain`
   data is fundamentally `map<string,string>` per row, so nothing richer is
   lost by this, and it keeps the entire FFI surface to four `extern "C"`
   functions (see `osquery-sys/shim/shim.h`).
-- **Singleton lifecycle**: `osquery::Initializer` installs process-wide
-  signal handlers and was not designed to be constructed/destroyed more
+- **Singleton lifecycle**: `osquery::Initializer` relies on one-shot
+  global state (gflags, glog) and was not designed to be constructed/destroyed more
   than once, so `OsqueryInstance` enforces at most one instance ever, for
   the lifetime of the process (see `osquery/src/instance.rs`).
 - **The final Rust binary links with the system's default linker driver,
@@ -294,10 +318,8 @@ by default it looks at `/usr/local/osquery-toolchain`
   by absolute path, appended at the very end of the link item list rather
   than left in their original early position, since GNU ld only pulls a
   static archive's members in if something already needs them at the
-  point it's processed. A one-line `sysctl()` stub (`shim/compat_stubs.cpp`,
-  its own tiny archive for the same end-of-list reason) papers over one
-  specific table's use of a glibc function removed in 2.30+ that we don't
-  exercise for SQL queries.
+  point it's processed. osquery's one use of glibc's removed `sysctl()`
+  wrapper is patched out at the source (see "osquery source patches").
 - **Link info is emitted as native, transitively-propagating Cargo
   directives, not raw passthrough flags**: `cargo:rustc-link-lib`/
   `cargo:rustc-link-search` (unlike `cargo:rustc-link-arg`, which only
