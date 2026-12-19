@@ -59,7 +59,7 @@ const OSQUERY_TAG: &str = "5.23.1";
 const OSQUERY_REPO_URL: &str = "https://github.com/osquery/osquery.git";
 
 /// Patches applied to osquery's own sources (`git apply`, in order) on every
-/// build path -- see each file's header. Embedded rather than read from disk
+/// build path -- see README's "osquery source patches". Embedded rather than read from disk
 /// at build time so a published crate can't silently ship without them.
 /// CI's native-build cache keys hash `osquery-sys/patches/**` alongside this
 /// file, so editing a patch invalidates cached builds.
@@ -174,9 +174,17 @@ fn main() {
             .unwrap_or_else(|e| panic!("failed to remove stale {}: {e}", build_dir.display()));
     }
 
+    // An osqueryd built before the current patch set (patches added or
+    // edited since) must be rebuilt; CMake's incremental build picks up the
+    // re-patched sources.
+    let build_stamp = build_dir.join(PATCH_STAMP_FILE);
+    let patches_current =
+        fs::read_to_string(&build_stamp).is_ok_and(|stamp| stamp == patch_set_stamp());
     let osqueryd_path = find_osqueryd(&build_dir);
-    if osqueryd_path.is_none() {
+    if osqueryd_path.is_none() || !patches_current {
         configure_and_build(&src_dir, &build_dir);
+        fs::write(&build_stamp, patch_set_stamp())
+            .unwrap_or_else(|e| panic!("failed to write {}: {e}", build_stamp.display()));
     }
     let osqueryd_path =
         find_osqueryd(&build_dir).expect("osqueryd was not produced by the configured build");
@@ -835,30 +843,63 @@ fn ensure_osquery_source(dest: &Path) -> bool {
     true
 }
 
-/// Applies `OSQUERY_PATCHES` to the osquery checkout. Idempotent: a patch
-/// that already reverse-applies cleanly is skipped, so cached checkouts
-/// (and re-runs) are handled the same as fresh clones. A patch that neither
-/// applies nor is already applied is a hard error -- osquery's sources
-/// moved and the patch needs refreshing.
-fn apply_osquery_patches(src_dir: &Path) {
-    for (name, patch) in OSQUERY_PATCHES {
-        // Windows checkouts can come back CRLF (see
-        // patch_boost_mpl_enum_constexpr_conversion); patches are LF.
-        for file in patch_target_files(patch) {
-            let path = src_dir.join(file);
-            if let Ok(contents) = fs::read_to_string(&path) {
-                if contents.contains("\r\n") {
-                    fs::write(&path, contents.replace("\r\n", "\n")).unwrap_or_else(|e| {
-                        panic!("failed to normalize line endings in {}: {e}", path.display())
-                    });
-                }
-            }
-        }
+/// Name of the stamp file recording which patch set (see `patch_set_stamp`)
+/// a source checkout or build directory was last patched/built with.
+const PATCH_STAMP_FILE: &str = ".osquery-sys-patches";
 
-        if git_apply(src_dir, patch, &["--check", "--reverse"]) {
-            continue; // already applied
+/// SHA-256 over every `OSQUERY_PATCHES` entry, in order.
+fn patch_set_stamp() -> String {
+    let mut all = String::new();
+    for (name, patch) in OSQUERY_PATCHES {
+        all.push_str(name);
+        all.push('\0');
+        all.push_str(patch);
+        all.push('\0');
+    }
+    sha256_hex(all.as_bytes())
+}
+
+/// Applies `OSQUERY_PATCHES` to the osquery checkout. A stamp file records
+/// the applied patch set, so this is a no-op on an already-patched checkout.
+/// When the patch set changed (a patch was added or edited), every file a
+/// patch touches is reset to the pinned tag's version first (`git checkout
+/// HEAD -- <files>`), then all patches are applied fresh. A patch that
+/// doesn't apply is a hard error -- osquery's sources moved and the patch
+/// needs refreshing.
+fn apply_osquery_patches(src_dir: &Path) {
+    let stamp_path = src_dir.join(PATCH_STAMP_FILE);
+    let stamp = patch_set_stamp();
+    if fs::read_to_string(&stamp_path).is_ok_and(|s| s == stamp) {
+        return;
+    }
+
+    let files: Vec<&str> = OSQUERY_PATCHES
+        .iter()
+        .flat_map(|(_, patch)| patch_target_files(patch))
+        .collect();
+    // Undo whatever an older patch set left behind. Fails harmlessly on a
+    // fresh clone with nothing to undo, or an OSQUERY_SYS_SRC_DIR that isn't
+    // a git checkout (the apply below then reports any conflict).
+    let _ = git(src_dir)
+        .args(["checkout", "HEAD", "--"])
+        .args(&files)
+        .status();
+
+    // Windows checkouts can come back CRLF (see
+    // patch_boost_mpl_enum_constexpr_conversion); patches are LF.
+    for file in &files {
+        let path = src_dir.join(file);
+        if let Ok(contents) = fs::read_to_string(&path)
+            && contents.contains("\r\n")
+        {
+            fs::write(&path, contents.replace("\r\n", "\n")).unwrap_or_else(|e| {
+                panic!("failed to normalize line endings in {}: {e}", path.display())
+            });
         }
-        if !git_apply(src_dir, patch, &[]) {
+    }
+
+    for (name, patch) in OSQUERY_PATCHES {
+        if !git_apply(src_dir, patch) {
             panic!(
                 "osquery-sys: patches/{name} does not apply to osquery {OSQUERY_TAG} in {} -- \
                  refresh it against the pinned tag",
@@ -866,6 +907,8 @@ fn apply_osquery_patches(src_dir: &Path) {
             );
         }
     }
+    fs::write(&stamp_path, stamp)
+        .unwrap_or_else(|e| panic!("failed to write {}: {e}", stamp_path.display()));
 }
 
 /// Paths a unified diff modifies, from its `+++ b/<path>` headers.
@@ -876,27 +919,27 @@ fn patch_target_files(patch: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Runs `git apply <extra_args> -` in `src_dir` with `patch` on stdin,
-/// returning whether it succeeded. `GIT_CEILING_DIRECTORIES` keeps git from
-/// resolving paths against an enclosing repository when `src_dir` (e.g. an
+/// A `git` command running in `src_dir`. `GIT_CEILING_DIRECTORIES` keeps git
+/// from resolving against an enclosing repository when `src_dir` (e.g. an
 /// `OSQUERY_SYS_SRC_DIR` override) isn't a git checkout itself.
-fn git_apply(src_dir: &Path, patch: &str, extra_args: &[&str]) -> bool {
-    use std::io::Write;
-    use std::process::Stdio;
-
+fn git(src_dir: &Path) -> Command {
     let mut command = Command::new("git");
-    command
-        .current_dir(src_dir)
-        .arg("apply")
-        .args(extra_args)
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    command.current_dir(src_dir);
     if let Some(parent) = src_dir.parent() {
         command.env("GIT_CEILING_DIRECTORIES", parent);
     }
-    let mut child = command
+    command
+}
+
+/// Runs `git apply -` in `src_dir` with `patch` on stdin, returning whether
+/// it succeeded.
+fn git_apply(src_dir: &Path, patch: &str) -> bool {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = git(src_dir)
+        .args(["apply", "-"])
+        .stdin(Stdio::piped())
         .spawn()
         .unwrap_or_else(|e| panic!("failed to spawn git apply: {e}"));
     child

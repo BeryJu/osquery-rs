@@ -1,8 +1,8 @@
 diff --git a/osquery/core/init.cpp b/osquery/core/init.cpp
-index 12e6525..2d5c5e1 100644
+index 12e6525..0c37cb0 100644
 --- a/osquery/core/init.cpp
 +++ b/osquery/core/init.cpp
-@@ -127,6 +127,12 @@ DECLARE_bool(ignore_registry_exceptions);
+@@ -127,6 +127,13 @@ DECLARE_bool(ignore_registry_exceptions);
  CLI_FLAG(bool, S, false, "Run as a shell process");
  CLI_FLAG(bool, D, false, "Run as a daemon process");
  CLI_FLAG(bool, daemonize, false, "Attempt to daemonize (POSIX only)");
@@ -11,11 +11,25 @@ index 12e6525..2d5c5e1 100644
 +         embedded,
 +         false,
 +         "Running in-process inside a host application: do not install "
-+         "signal handlers or create a shell home directory");
++         "signal handlers or create a shell home directory, keep logging "
++         "enabled");
  CLI_FLAG(uint64,
           alarm_timeout,
           15,
-@@ -381,7 +387,15 @@ Initializer::Initializer(int& argc,
+@@ -357,7 +364,11 @@ Initializer::Initializer(int& argc,
+   if (isShell()) {
+     // Do not set these values before calling ParseCommandLineFlags.
+     // These values are force-set and ignore the configuration and CLI.
+-    FLAGS_disable_logging = true;
++    // Embedded hosts keep logging: status logs must reach the host's logger
++    // plugin instead of glog's stderr.
++    if (!FLAGS_embedded) {
++      FLAGS_disable_logging = true;
++    }
+     FLAGS_disable_watchdog = true;
+   }
+ 
+@@ -381,7 +392,15 @@ Initializer::Initializer(int& argc,
      }
    }
  
@@ -32,7 +46,7 @@ index 12e6525..2d5c5e1 100644
      // Initialize the shell after setting modified defaults and parsing flags.
      initShell();
    }
-@@ -389,9 +403,13 @@ Initializer::Initializer(int& argc,
+@@ -389,9 +408,13 @@ Initializer::Initializer(int& argc,
      initWorkDirectories();
    }
  

@@ -29,16 +29,101 @@ pub struct OsqueryInstance {
     shutdown_called: bool,
 }
 
+/// Builder for an [`OsqueryInstance`] with a config and/or startup flags.
+///
+/// ```no_run
+/// # fn main() -> Result<(), osquery::OsqueryError> {
+/// let osquery = osquery::OsqueryInstance::builder()
+///     .config(r#"{ "views": { "root_procs": "SELECT pid, name FROM processes WHERE uid = 0" } }"#)
+///     .flag("disable_tables", "curl,curl_certificate")
+///     .start()?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Default, Clone)]
+pub struct OsqueryBuilder {
+    config: Option<String>,
+    flags: Vec<(String, String)>,
+}
+
+impl OsqueryBuilder {
+    /// osquery config JSON (`options`, `views`, `auto_table_construction`,
+    /// `decorators`, `yara`, ...; `#`/`//` comment lines allowed). Scheduled
+    /// queries and packs are accepted but never run -- there is no scheduler
+    /// in an embedded runtime. The host's own `/etc/osquery` config is never
+    /// read either way. `start` returns `OsqueryError::InvalidConfig` if it
+    /// isn't a JSON object.
+    pub fn config(mut self, config: impl Into<String>) -> Self {
+        self.config = Some(config.into());
+        self
+    }
+
+    /// An osquery flag (name without leading dashes) to start with,
+    /// including CLI-only flags a config's `options` can't set, such as
+    /// `disable_tables`/`enable_tables`. `start` returns
+    /// `OsqueryError::InvalidFlag` for unknown flags, values that don't parse
+    /// for the flag's type, and flags reserved by the embedded runtime
+    /// (`embedded`, `disable_extensions`, `config_plugin`, `logger_plugin`,
+    /// `S`, `D`, `daemonize`).
+    pub fn flag(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.flags.push((name.into(), value.into()));
+        self
+    }
+
+    /// Starts the runtime. Same singleton rules as
+    /// [`OsqueryInstance::start`]; a config or flag error doesn't use up the
+    /// process's one start.
+    pub fn start(self) -> Result<OsqueryInstance, OsqueryError> {
+        OsqueryInstance::start_inner(self.config.as_deref(), &self.flags)
+    }
+}
+
 impl OsqueryInstance {
-    /// Starts the embedded osquery runtime. Returns
+    /// Starts the embedded osquery runtime with an empty config. Returns
     /// `OsqueryError::AlreadyInitialized` if an `OsqueryInstance` has
     /// already been started in this process (whether or not it has since
     /// been shut down).
     pub fn start() -> Result<Self, OsqueryError> {
+        Self::start_inner(None, &[])
+    }
+
+    /// Starts the embedded osquery runtime with `config`. Shorthand for
+    /// `OsqueryInstance::builder().config(config).start()`.
+    pub fn start_with_config(config: &str) -> Result<Self, OsqueryError> {
+        Self::builder().config(config).start()
+    }
+
+    /// Configures the runtime before starting it: an osquery config and/or
+    /// startup flags. See [`OsqueryBuilder`].
+    pub fn builder() -> OsqueryBuilder {
+        OsqueryBuilder::default()
+    }
+
+    fn start_inner(config: Option<&str>, flags: &[(String, String)]) -> Result<Self, OsqueryError> {
         if INITIALIZED.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             != Ok(false)
         {
             return Err(OsqueryError::AlreadyInitialized);
+        }
+
+        // Done after claiming INITIALIZED so neither can race into another
+        // instance's runtime. On failure nothing was started, so release
+        // the claim and let the caller retry. (Flags set before a failing
+        // one keep their values for that retry.)
+        let prepare = || -> Result<(), OsqueryError> {
+            for (name, value) in flags {
+                set_flag(name, value)?;
+            }
+            if let Some(config) = config {
+                // Before init this only validates and stores the config
+                // for the shim's config plugin to serve during startup.
+                set_config(config)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = prepare() {
+            INITIALIZED.store(false, Ordering::SeqCst);
+            return Err(e);
         }
 
         // Must happen before osquery_embed_init: the callback is wired
@@ -48,9 +133,8 @@ impl OsqueryInstance {
         crate::logging::install();
 
         // The shim ignores argc/argv today (it constructs its own fixed
-        // argv internally so `--disable_extensions=true` is always
-        // present); the parameters exist for future flexibility. See
-        // shim/shim.cpp.
+        // argv internally); the parameters exist for future flexibility.
+        // See shim/shim.cpp.
         let code = unsafe { osquery_sys::osquery_embed_init(0, ptr::null_mut()) };
         match code as u32 {
             osquery_sys::OSQUERY_EMBED_OK => Ok(OsqueryInstance {
@@ -59,6 +143,15 @@ impl OsqueryInstance {
             osquery_sys::OSQUERY_EMBED_ALREADY_INITIALIZED => Err(OsqueryError::AlreadyInitialized),
             _ => Err(OsqueryError::Ffi { code }),
         }
+    }
+
+    /// Replaces the running config (same format as
+    /// [`start_with_config`](Self::start_with_config)). Applied through
+    /// osquery's own config update path; returns
+    /// `OsqueryError::InvalidConfig` if osquery rejects it, in which case
+    /// the previous config stays in effect.
+    pub fn set_config(&self, config: &str) -> Result<(), OsqueryError> {
+        set_config(config)
     }
 
     pub fn query_row(&self, sql: &str) -> Result<QueryResult<Row>, OsqueryError> {
@@ -120,6 +213,55 @@ impl OsqueryInstance {
 impl Drop for OsqueryInstance {
     fn drop(&mut self) {
         let _ = self.shutdown();
+    }
+}
+
+fn set_flag(name: &str, value: &str) -> Result<(), OsqueryError> {
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_len: usize = 0;
+    let code = unsafe {
+        osquery_sys::osquery_embed_set_flag(
+            name.as_ptr() as *const c_char,
+            name.len(),
+            value.as_ptr() as *const c_char,
+            value.len(),
+            &mut out_json,
+            &mut out_len,
+        )
+    };
+    let json_bytes = read_and_free(out_json, out_len);
+    match code as u32 {
+        osquery_sys::OSQUERY_EMBED_OK => Ok(()),
+        osquery_sys::OSQUERY_EMBED_ALREADY_INITIALIZED => Err(OsqueryError::AlreadyInitialized),
+        _ => match error_message(json_bytes) {
+            Some(message) => Err(OsqueryError::InvalidFlag { message }),
+            None => Err(OsqueryError::Ffi { code }),
+        },
+    }
+}
+
+fn set_config(config: &str) -> Result<(), OsqueryError> {
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_len: usize = 0;
+    let code = unsafe {
+        osquery_sys::osquery_embed_set_config(
+            config.as_ptr() as *const c_char,
+            config.len(),
+            &mut out_json,
+            &mut out_len,
+        )
+    };
+    let json_bytes = read_and_free(out_json, out_len);
+    match code as u32 {
+        osquery_sys::OSQUERY_EMBED_OK => Ok(()),
+        osquery_sys::OSQUERY_EMBED_INVALID_CONFIG => Err(OsqueryError::InvalidConfig {
+            message: error_message(json_bytes).unwrap_or_else(|| "invalid config".to_string()),
+        }),
+        osquery_sys::OSQUERY_EMBED_NOT_INITIALIZED => Err(OsqueryError::NotInitialized),
+        _ => match error_message(json_bytes) {
+            Some(message) => Err(OsqueryError::InvalidConfig { message }),
+            None => Err(OsqueryError::Ffi { code }),
+        },
     }
 }
 

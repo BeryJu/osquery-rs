@@ -3,7 +3,7 @@
 //! (no singleton enforcement, no `Drop`) -- see the `osquery` crate for a
 //! safe wrapper. Prefer that crate unless you have a specific reason not to.
 //!
-//! Hand-written rather than bindgen-generated: shim.h's surface is four
+//! Hand-written rather than bindgen-generated: shim.h's surface is a handful of
 //! functions and one enum, and bindgen requires libclang to be available at
 //! build time purely to parse that -- not worth the extra system dependency
 //! for a header this small. Keep this in sync with shim/shim.h by hand.
@@ -18,6 +18,8 @@ pub const OSQUERY_EMBED_NOT_INITIALIZED: u32 = 2;
 pub const OSQUERY_EMBED_QUERY_FAILED: u32 = 3;
 pub const OSQUERY_EMBED_EXCEPTION: u32 = 4;
 pub const OSQUERY_EMBED_UNKNOWN: u32 = 5;
+pub const OSQUERY_EMBED_INVALID_CONFIG: u32 = 6;
+pub const OSQUERY_EMBED_INVALID_FLAG: u32 = 7;
 
 /// Severity levels passed to an `osquery_embed_log_callback`, mirroring
 /// osquery's own `StatusLogSeverity` (see
@@ -45,6 +47,20 @@ unsafe extern "C" {
     pub fn osquery_embed_query(
         sql: *const c_char,
         sql_len: usize,
+        out_json: *mut *mut c_char,
+        out_len: *mut usize,
+    ) -> i32;
+    pub fn osquery_embed_set_config(
+        json: *const c_char,
+        json_len: usize,
+        out_json: *mut *mut c_char,
+        out_len: *mut usize,
+    ) -> i32;
+    pub fn osquery_embed_set_flag(
+        name: *const c_char,
+        name_len: usize,
+        value: *const c_char,
+        value_len: usize,
         out_json: *mut *mut c_char,
         out_len: *mut usize,
     ) -> i32;
