@@ -1393,6 +1393,7 @@ enum LinkItem {
 /// here comes from this one crate's build script, so the order we computed
 /// while parsing osquery's own link.txt is preserved exactly.
 fn emit_link_items(items: &[LinkItem]) {
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     // Every prebuilt-bundle archive shares one lib/ dir; print it once, not
     // once per archive. Dropping repeats can't change resolution, since the
     // linker searches -L dirs in first-seen order.
@@ -1406,6 +1407,13 @@ fn emit_link_items(items: &[LinkItem]) {
             } => {
                 if searched.insert(dir) {
                     println!("cargo:rustc-link-search=native={}", dir.display());
+                }
+                // These live outside OUT_DIR, so a CI cache can drop them while
+                // keeping Cargo's fingerprint; a missing file reruns this script.
+                // OUT_DIR archives are rewritten every run and would always be stale.
+                if !dir.starts_with(&out_dir) {
+                    let archive = dir.join(archive_file_name(name));
+                    println!("cargo:rerun-if-changed={}", archive.display());
                 }
                 if *whole_archive {
                     println!("cargo:rustc-link-lib=static:+whole-archive={name}");
