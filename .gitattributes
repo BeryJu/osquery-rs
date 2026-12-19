@@ -1,0 +1,3 @@
+# osquery source patches must stay byte-exact LF: git apply rejects CRLF
+# patches against osquery's LF sources (see osquery_patches in build.rs).
+osquery-sys/patches/*.patch -text

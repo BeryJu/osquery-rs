@@ -847,13 +847,26 @@ fn ensure_osquery_source(dest: &Path) -> bool {
 /// a source checkout or build directory was last patched/built with.
 const PATCH_STAMP_FILE: &str = ".osquery-sys-patches";
 
+/// `OSQUERY_PATCHES` with line endings normalized to LF. A Windows checkout
+/// with `core.autocrlf=true` (the GitHub Windows runners' default) turns
+/// the patch files CRLF, which `git apply` rejects against LF sources --
+/// and the `+++ b/<path>` headers would carry a trailing `\r`.
+/// `.gitattributes` also marks them `-text`; this covers checkouts or
+/// packaged crates made without it.
+fn osquery_patches() -> Vec<(&'static str, String)> {
+    OSQUERY_PATCHES
+        .iter()
+        .map(|(name, patch)| (*name, patch.replace("\r\n", "\n")))
+        .collect()
+}
+
 /// SHA-256 over every `OSQUERY_PATCHES` entry, in order.
 fn patch_set_stamp() -> String {
     let mut all = String::new();
-    for (name, patch) in OSQUERY_PATCHES {
+    for (name, patch) in osquery_patches() {
         all.push_str(name);
         all.push('\0');
-        all.push_str(patch);
+        all.push_str(&patch);
         all.push('\0');
     }
     sha256_hex(all.as_bytes())
@@ -873,7 +886,17 @@ fn apply_osquery_patches(src_dir: &Path) {
         return;
     }
 
-    let files: Vec<&str> = OSQUERY_PATCHES
+    // Drop the stamp first: if anything below fails (reset done, apply
+    // panics), the next run must retry instead of trusting a stale stamp
+    // on an unpatched tree.
+    match fs::remove_file(&stamp_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("failed to remove {}: {e}", stamp_path.display()),
+    }
+
+    let patches = osquery_patches();
+    let files: Vec<&str> = patches
         .iter()
         .flat_map(|(_, patch)| patch_target_files(patch))
         .collect();
@@ -898,7 +921,7 @@ fn apply_osquery_patches(src_dir: &Path) {
         }
     }
 
-    for (name, patch) in OSQUERY_PATCHES {
+    for (name, patch) in &patches {
         if !git_apply(src_dir, patch) {
             panic!(
                 "osquery-sys: patches/{name} does not apply to osquery {OSQUERY_TAG} in {} -- \

@@ -59,12 +59,26 @@ fn instance() -> &'static OsqueryInstance {
     })
 }
 
+// One sequential test: set_config replaces the whole config on the shared
+// instance, so start-time and runtime checks can't run in parallel.
 #[test]
-fn config_applied_at_start() {
+fn config_applied_at_start_then_replaced_at_runtime() {
     let instance = instance();
     assert_eq!(flag(instance, "table_delay"), "7");
     let rows = instance.query_row("SELECT value FROM answer").unwrap().rows;
     assert_eq!(rows[0]["value"], "42");
+
+    instance
+        .set_config(r#"{"options": {"table_delay": 9}}"#)
+        .expect("valid runtime config");
+    assert_eq!(flag(instance, "table_delay"), "9");
+
+    match instance.set_config("[1, 2]") {
+        Err(OsqueryError::InvalidConfig { message }) => {
+            assert!(!message.is_empty())
+        }
+        other => panic!("expected InvalidConfig, got {other:?}"),
+    }
 }
 
 #[test]
@@ -78,20 +92,4 @@ fn cli_only_flag_set_at_start() {
         matches!(&err, OsqueryError::QueryFailed { message } if message.contains("no such table")),
         "unexpected error: {err:?}"
     );
-}
-
-#[test]
-fn config_can_be_replaced_at_runtime() {
-    let instance = instance();
-    instance
-        .set_config(r#"{"options": {"table_delay": 9}}"#)
-        .expect("valid runtime config");
-    assert_eq!(flag(instance, "table_delay"), "9");
-
-    match instance.set_config("[1, 2]") {
-        Err(OsqueryError::InvalidConfig { message }) => {
-            assert!(!message.is_empty())
-        }
-        other => panic!("expected InvalidConfig, got {other:?}"),
-    }
 }
