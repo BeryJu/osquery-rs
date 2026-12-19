@@ -29,6 +29,7 @@
 #include <osquery/registry/registry_factory.h>
 #include <osquery/sql/sql.h>
 #include <osquery/utils/info/tool_type.h>
+#include <osquery/utils/json/json.h>
 
 // Declared (CLI_FLAG) in osquery/extensions/extensions.cpp; default false.
 // startExtensionManager()/initShellSocket() both check this flag first and
@@ -126,10 +127,48 @@ char* dup_cstr(const std::string& s) {
   return out;
 }
 
+// Hands `s` to the caller via the (nullable) out-params. Returns false if
+// the copy couldn't be allocated.
+bool set_out(const std::string& s, char** out_json, size_t* out_len) {
+  char* buf = dup_cstr(s);
+  if (buf == nullptr) {
+    return false;
+  }
+  if (out_json != nullptr) {
+    *out_json = buf;
+  } else {
+    delete[] buf;
+  }
+  if (out_len != nullptr) {
+    *out_len = s.size();
+  }
+  return true;
+}
+
+// Writes `{"error": message}` with real JSON string escaping (osquery's own
+// rapidjson wrapper) -- SQLite messages routinely contain quotes, e.g.
+// `near "SELEC": syntax error`.
+void set_error(const std::string& message, char** out_json, size_t* out_len) {
+  std::string json;
+  try {
+    auto doc = osquery::JSON::newObject();
+    doc.addCopy("error", message);
+    if (!doc.toString(json).ok()) {
+      json.clear();
+    }
+  } catch (...) {
+    json.clear();
+  }
+  if (json.empty()) {
+    json = "{\"error\":\"failed to serialize osquery error message\"}";
+  }
+  set_out(json, out_json, out_len);
+}
+
 #if !defined(_WIN32)
-// osquery::Initializer's constructor/start() install raw signal()/
-// sigaction() handlers for these signals, unconditionally replacing
-// whatever the host process (e.g. Rust/tokio via signal-hook-registry) had
+// osquery::Initializer's constructor/start() install raw signal() handlers
+// (SIGTERM/SIGINT/SIGUSR1 as of osquery 5.23, see init.cpp),
+// unconditionally replacing whatever the host process (e.g. Rust/tokio via signal-hook-registry) had
 // installed -- confirmed both by reading this behavior and documented on
 // the Rust side in osquery::instance.rs. In this embedded, no-dispatcher-
 // loop use case, osquery's own replacement handler is never observed by
@@ -138,21 +177,29 @@ char* dup_cstr(const std::string& s) {
 // handling silently stops working. Save the host's dispositions before
 // Initializer construction and restore them right after, so this embedded
 // init doesn't leave the host process unable to be signaled.
-constexpr int kGuardedSignals[] = {SIGHUP, SIGINT, SIGTERM, SIGABRT, SIGUSR1};
+//
+// Covers every signal number rather than a hand-picked list, so a future
+// osquery version that starts touching another signal can't silently
+// reintroduce this. Numbers sigaction() rejects (SIGKILL/SIGSTOP, glibc's
+// reserved NPTL signals) are skipped on restore.
+struct SavedSignals {
+  std::array<struct sigaction, NSIG> actions{};
+  std::array<bool, NSIG> valid{};
+};
 
-std::array<struct sigaction, std::size(kGuardedSignals)>
-save_signal_dispositions() {
-  std::array<struct sigaction, std::size(kGuardedSignals)> saved{};
-  for (size_t i = 0; i < std::size(kGuardedSignals); ++i) {
-    sigaction(kGuardedSignals[i], nullptr, &saved[i]);
+SavedSignals save_signal_dispositions() {
+  SavedSignals saved;
+  for (int sig = 1; sig < NSIG; ++sig) {
+    saved.valid[sig] = sigaction(sig, nullptr, &saved.actions[sig]) == 0;
   }
   return saved;
 }
 
-void restore_signal_dispositions(
-    const std::array<struct sigaction, std::size(kGuardedSignals)>& saved) {
-  for (size_t i = 0; i < std::size(kGuardedSignals); ++i) {
-    sigaction(kGuardedSignals[i], &saved[i], nullptr);
+void restore_signal_dispositions(const SavedSignals& saved) {
+  for (int sig = 1; sig < NSIG; ++sig) {
+    if (saved.valid[sig] && sig != SIGKILL && sig != SIGSTOP) {
+      sigaction(sig, &saved.actions[sig], nullptr);
+    }
   }
 }
 #endif // !defined(_WIN32)
@@ -315,6 +362,13 @@ extern "C" int32_t osquery_embed_init(int argc, char** argv) {
       // Nothing more this thread can do about a failed shutdown; let it
       // exit regardless so osquery_embed_shutdown's join() doesn't hang.
     }
+    // shutdown() stopped all services, closed the database and freed
+    // gflags' storage (ShutDownCommandLineFlags) -- the runtime is unusable
+    // from here on. Dropping the Initializer makes osquery_embed_query
+    // return NOT_INITIALIZED instead of running against freed state.
+    // Safe without g_mutex: osquery_embed_shutdown holds it while joining
+    // this thread.
+    g_initializer.reset();
   });
 
   auto code = init_result_future.get();
@@ -385,39 +439,27 @@ extern "C" int32_t osquery_embed_query(const char* sql,
     std::string sql_str(sql, sql_len);
     osquery::QueryData results;
     auto status = osquery::query(sql_str, results);
-
     if (!status.ok()) {
-      std::string err = "{\"error\":\"" + status.getMessage() + "\"}";
-      char* buf = dup_cstr(err);
-      if (buf != nullptr) {
-        if (out_json != nullptr) {
-          *out_json = buf;
-        }
-        if (out_len != nullptr) {
-          *out_len = err.size();
-        }
-      }
+      set_error(status.getMessage(), out_json, out_len);
       return OSQUERY_EMBED_QUERY_FAILED;
     }
 
     std::string json;
     auto json_status = osquery::serializeQueryDataJSON(results, json);
     if (!json_status.ok()) {
+      set_error("failed to serialize query results: " +
+                    json_status.getMessage(),
+                out_json,
+                out_len);
       return OSQUERY_EMBED_EXCEPTION;
     }
 
-    char* buf = dup_cstr(json);
-    if (buf == nullptr) {
-      return OSQUERY_EMBED_UNKNOWN;
-    }
-    if (out_json != nullptr) {
-      *out_json = buf;
-    }
-    if (out_len != nullptr) {
-      *out_len = json.size();
-    }
-    return OSQUERY_EMBED_OK;
-  } catch (const std::exception&) {
+    return set_out(json, out_json, out_len) ? OSQUERY_EMBED_OK
+                                            : OSQUERY_EMBED_UNKNOWN;
+  } catch (const std::exception& e) {
+    // Table generators can throw (e.g. std::future_error); keep the message
+    // instead of collapsing it into a bare status code.
+    set_error(e.what(), out_json, out_len);
     return OSQUERY_EMBED_EXCEPTION;
   } catch (...) {
     return OSQUERY_EMBED_UNKNOWN;

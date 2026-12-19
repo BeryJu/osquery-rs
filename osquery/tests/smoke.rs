@@ -104,3 +104,21 @@ fn list_em_files(dir: &Path) -> std::collections::HashSet<String> {
         .filter(|n| n.contains(".em"))
         .collect()
 }
+
+// Regression: the shim used to build its `{"error": ...}` envelope by string
+// concatenation, so any osquery/SQLite message containing a quote (e.g.
+// `near "SELEC": syntax error`) produced invalid JSON and the real message
+// was replaced with a generic "query failed".
+#[test]
+fn query_error_message_survives_quotes() {
+    let err = instance()
+        .query_row("SELEC 1")
+        .expect_err("invalid SQL should fail");
+    match err {
+        OsqueryError::QueryFailed { message } => assert!(
+            message.contains("syntax error") && message.contains("\"SELEC\""),
+            "expected the real SQLite error message, got {message:?}"
+        ),
+        other => panic!("expected QueryFailed, got {other:?}"),
+    }
+}

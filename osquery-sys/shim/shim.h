@@ -40,8 +40,11 @@ int32_t osquery_embed_shutdown(void);
 // Runs a SQL query in-process and returns the results as a JSON array string
 // (one object per row, string-valued fields) via *out_json/*out_len. On
 // success returns OSQUERY_EMBED_OK and *out_json is a NUL-terminated buffer
-// owned by the caller (free with osquery_embed_free_string). On failure,
-// *out_json may still be set to a JSON error envelope, or left NULL.
+// owned by the caller (free with osquery_embed_free_string). On
+// OSQUERY_EMBED_QUERY_FAILED or OSQUERY_EMBED_EXCEPTION, *out_json is set
+// (when allocation succeeds) to a properly escaped `{"error": "<message>"}`
+// envelope; it is left NULL for any other status. Returns
+// OSQUERY_EMBED_NOT_INITIALIZED before init and after shutdown.
 int32_t osquery_embed_query(const char* sql,
                             size_t sql_len,
                             char** out_json,

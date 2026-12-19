@@ -88,17 +88,15 @@ impl OsqueryInstance {
                 let result: QueryResult<T> = serde_json::from_slice(&json)?;
                 Ok(result)
             }
-            osquery_sys::OSQUERY_EMBED_QUERY_FAILED => {
-                let message = json_bytes
-                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                    .and_then(|v| {
-                        v.get("error")
-                            .and_then(|e| e.as_str())
-                            .map(|s| s.to_string())
-                    })
-                    .unwrap_or_else(|| "query failed".to_string());
-                Err(OsqueryError::QueryFailed { message })
-            }
+            osquery_sys::OSQUERY_EMBED_QUERY_FAILED => Err(OsqueryError::QueryFailed {
+                message: error_message(json_bytes).unwrap_or_else(|| "query failed".to_string()),
+            }),
+            // A C++ exception escaped osquery (e.g. from a table generator);
+            // the shim forwards its what() when it has one.
+            osquery_sys::OSQUERY_EMBED_EXCEPTION => match error_message(json_bytes) {
+                Some(message) => Err(OsqueryError::QueryFailed { message }),
+                None => Err(OsqueryError::Ffi { code }),
+            },
             osquery_sys::OSQUERY_EMBED_NOT_INITIALIZED => Err(OsqueryError::NotInitialized),
             _ => Err(OsqueryError::Ffi { code }),
         }
@@ -124,6 +122,14 @@ impl Drop for OsqueryInstance {
     fn drop(&mut self) {
         let _ = self.shutdown();
     }
+}
+
+/// Extracts `message` from the shim's `{"error": message}` envelope. Lossy on
+/// invalid UTF-8: osquery messages can embed raw bytes from the system.
+fn error_message(json_bytes: Option<Vec<u8>>) -> Option<String> {
+    let json = String::from_utf8_lossy(&json_bytes?).into_owned();
+    let value: serde_json::Value = serde_json::from_str(&json).ok()?;
+    value.get("error")?.as_str().map(str::to_string)
 }
 
 fn read_and_free(ptr: *mut c_char, len: usize) -> Option<Vec<u8>> {
