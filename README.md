@@ -31,8 +31,8 @@ runners), macOS, and Windows on every push
 (`OSQUERY_SYS_FORCE_SOURCE_BUILD=1` is set there specifically so it keeps
 testing that path even once real prebuilt releases exist). A separate
 workflow
-(`.github/workflows/release.yml`) builds, packages, and publishes prebuilt
-bundles whenever a version tag is pushed -- see "Release process" below.
+(`.github/workflows/release.yml`, run manually with a version) builds,
+packages, and publishes prebuilt bundles -- see "Release process" below.
 All of this is new and, as of this writing, **unverified against real CI
 runs for large parts of it** -- Windows in particular has needed multiple
 rounds of iteration (osquery's own build only documents/tests the
@@ -41,9 +41,7 @@ multi-config "Visual Studio" CMake generator, which doesn't produce the
 "NMake Makefiles" generator forced instead turned out to skip `link.txt`
 entirely in favor of an inline response-file block embedded in
 `build.make` -- see `find_link_line`/`extract_link_line_from_build_make`
-in `osquery-sys/build.rs`), and the release workflow / manylinux2014
-containerization have not yet been exercised by a real tag push at all.
-Expect iteration.
+in `osquery-sys/build.rs`). Expect iteration.
 
 ## Crates
 
@@ -225,26 +223,38 @@ by default it looks at `/usr/local/osquery-toolchain`
 
 ## Release process (maintainers)
 
-1. Bump `workspace.package.version` **and** the version pinned in
-   `workspace.dependencies.osquery-sys` (both in the root `Cargo.toml` --
-   the latter exists because `cargo publish` needs a real version
-   requirement on that path dependency, not just a path; see the comment
-   there) to the same new value. Commit.
-2. Tag that commit `v<version>` (e.g. `v0.2.2`) and push the tag.
-3. `.github/workflows/release.yml` takes over automatically: builds
-   osquery from source for all 4 target triples, packages each into a prebuilt
-   bundle, uploads them as a **draft** GitHub Release, commits the
-   computed checksums to `osquery-sys/prebuilt-checksums.v1` on `main`,
-   re-downloads and re-verifies every uploaded asset against those same
-   checksums, publishes the release, and finally runs `cargo publish` for
-   both crates -- requires a `CARGO_REGISTRY_TOKEN` repo secret (a
-   crates.io API token with publish rights for both crates) to be
-   configured once, manually, ahead of time.
-4. If anything in step 3 fails partway, fix the issue and re-push the same
-   tag (`git tag -f v<version> && git push -f origin v<version>`) to retry
-   -- the workflow re-derives everything from the current source tree each
-   time and overwrites its own prior draft/checksum entries for that exact
-   version.
+Run the **Release** workflow (`.github/workflows/release.yml`) from `main`
+-- Actions -> Release -> Run workflow -- with the version to release, e.g.
+`0.2.8` (no leading `v`). Or: `gh workflow run release.yml -f version=0.2.8`.
+
+1. **prepare** checks the version is semver and tag `v<version>` doesn't
+   exist yet.
+2. **build-\*** builds osquery from source on all 4 target triples at the
+   dispatched commit and packages each into `.tar.gz` + `.tar.zst` bundles
+   (`.github/scripts/package-bundle.sh`).
+3. **release** makes one `release v<version>` commit on top of the
+   dispatched commit that bumps the version everywhere it's pinned
+   (`.github/scripts/bump-version.sh`: the workspace version, the
+   workspace's `osquery-sys` dependency pin, and `test/`) and records the
+   bundles' hashes in `osquery-sys/prebuilt-checksums.v1`. It pushes that
+   commit to `main` and tag `v<version>` atomically, then creates the
+   GitHub release with the bundles, re-downloads and verifies them, and
+   publishes it.
+
+The tagged commit carries both the new version and its own bundles'
+checksums, so a crate published from that tag verifies its downloads. Don't
+bump the version by hand beforehand.
+
+- **`main` moved during the build** (hours): the push is rejected and
+  nothing is tagged, since the bundles were built from the old tip. Re-run
+  the workflow from the current `main`.
+- **Something failed after the push** (release creation, upload,
+  verification): use *Re-run failed jobs*. The release job sees the
+  existing tag, checks that its checksums match the built bundles, and
+  carries on with the GitHub release.
+- `cargo publish` is still commented out at the end of the workflow. It
+  needs a `CARGO_REGISTRY_TOKEN` secret (crates.io token with publish rights
+  for both crates), then can be enabled; it publishes from the tag.
 
 ## How this works
 
@@ -344,7 +354,7 @@ by default it looks at `/usr/local/osquery-toolchain`
    `osquery/tests/smoke.rs` (passing on Linux/aarch64 as of this writing).
 2. **Stage 2 (in progress)**: prebuilt-artifact distribution (this
    document's "Default path: prebuilt download" and "Release process"
-   sections) -- implemented, but unverified against a real tag push/release
+   sections) -- implemented, but the manual release workflow is unverified
    as of this writing. CI is fully green on all 4 target triples (Linux
    x86_64 and aarch64, macOS, Windows -- build + integration tests). Also:
    generalize the query API further (e.g. typed columns).

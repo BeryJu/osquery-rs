@@ -1,29 +1,81 @@
 name: Release
 
-# Triggered by pushing a version tag (v<CARGO_PKG_VERSION>, e.g. v0.1.0):
-# builds osquery from source on all 4 target triples exactly like ci.yml
-# does, but additionally stages each build's own outputs into a prebuilt bundle
-# (see OSQUERY_SYS_PACKAGE_DIR / stage_prebuilt_package in
-# osquery-sys/build.rs), uploads those bundles as GitHub Release assets,
-# and only then runs `cargo publish`. This is what populates
-# osquery-sys/prebuilt-checksums.v1 and makes the default download path in
-# build.rs (try_prebuilt) actually have something to fetch for this version.
+# Manually triggered (Actions -> Release -> Run workflow, from main) with the
+# version to release, e.g. `0.2.8`:
 #
-# Maintainer release process: bump workspace.package.version (and the
-# workspace.dependencies.osquery-sys version pin next to it) in Cargo.toml,
-# commit, tag that commit `v<version>`, push the tag -- everything else
-# below is automated.
+# 1. prepare:  validates the version and that tag v<version> doesn't exist.
+# 2. build-*:  builds osquery from source on all 4 target triples at the
+#              dispatched commit and stages each build's outputs into a
+#              prebuilt bundle (OSQUERY_SYS_PACKAGE_DIR, see
+#              stage_prebuilt_package in osquery-sys/build.rs).
+# 3. release:  in ONE commit on top of the dispatched commit, bumps the
+#              version (.github/scripts/bump-version.sh) and records the
+#              bundles' hashes in osquery-sys/prebuilt-checksums.v1; pushes
+#              that commit to main together with tag v<version> (atomically);
+#              then creates the GitHub release with the bundles attached,
+#              re-downloads and verifies them, and publishes it.
 #
-# Unverified against a real tag push as of this writing (same caveat as
-# every other platform-specific piece of this project) -- expect iteration.
+# The tagged commit therefore carries both the new version and the matching
+# checksums, so a crate published from it can verify its own bundles.
+#
+# If main moved while the builds ran, the push is rejected (nothing is
+# tagged) -- re-run the workflow from the new main. If anything after the
+# push fails, use "Re-run failed jobs": the release job detects the existing
+# tag, checks its checksums against the built bundles, and carries on with
+# the GitHub release.
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, without the leading v (e.g. 0.2.8)"
+        required: true
+        type: string
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Only ever expanded through this env var in scripts, never ${{ }}-
+  # interpolated into them, and validated in `prepare` before any other job
+  # runs.
+  VERSION: ${{ inputs.version }}
+  # Bundles must come from a real from-source build. Without this, build.rs
+  # would find the *previous* release's bundle for the (not yet bumped)
+  # crate version, download it, and never stage a new one.
+  OSQUERY_SYS_FORCE_SOURCE_BUILD: "1"
 
 jobs:
+  prepare:
+    name: Validate release inputs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate version and tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Run the release workflow from main (got $GITHUB_REF)."
+            exit 1
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$VERSION' is not a semver version without a leading v (e.g. 0.2.8)."
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::Tag v$VERSION already exists. To retry a failed release, use \"Re-run failed jobs\" on its run instead."
+            exit 1
+          fi
+          echo "Releasing v$VERSION from $GITHUB_SHA"
+
   build-linux:
     name: Build prebuilt bundle (Linux x86_64)
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
@@ -33,47 +85,27 @@ jobs:
         uses: actions/cache@v6
         with:
           path: target/debug/osquery-sys
-          key: osquery-sys-linux-${{ hashFiles('osquery-sys/build.rs') }}
+          key: osquery-sys-linux-${{ hashFiles('osquery-sys/build.rs', 'osquery-sys/patches/**') }}
 
       - name: Build osquery-sys and stage the prebuilt bundle
         # See ci.yml's Linux job for why this runs via a manual `docker run`
-        # rather than the job-level `container:` key: GitHub Actions injects
-        # a Node.js runtime into a job-level container to run its own
-        # JS-based steps (actions/checkout, actions/cache, ...), and modern
-        # Node needs a far newer glibc than manylinux2014's CentOS-7-era
-        # 2.17 -- that combination crashes actions/checkout itself, before
-        # any of our own steps run. The container's old glibc only needs to
-        # be present for the actual build/link, not for anything Actions
-        # itself runs -- same reasoning as ci.yml, doubly so here since this
-        # job's own build output is exactly what gets uploaded and shipped
-        # to consumers.
+        # rather than the job-level `container:` key: Actions injects a
+        # Node.js runtime into job-level containers, and modern Node needs a
+        # far newer glibc than manylinux2014's 2.17. Only the build/link
+        # itself needs the old glibc -- and this job's output is exactly
+        # what ships to consumers.
         run: |
           docker run --rm \
             -v "${{ github.workspace }}:${{ github.workspace }}" \
             -w "${{ github.workspace }}" \
+            -e OSQUERY_SYS_FORCE_SOURCE_BUILD \
             -e OSQUERY_SYS_PACKAGE_DIR="${{ github.workspace }}/pkg" \
             quay.io/pypa/manylinux2014_x86_64 \
             bash .github/scripts/manylinux-entrypoint.sh \
             cargo build --workspace -vv
 
       - name: Package and hash the bundle
-        # Two archive formats per target -- see build.rs's `ARCHIVE_FORMATS`
-        # doc comment for why: plain gzip (.tar.gz) is decodable by every
-        # `tar` in existence (including AlmaLinux 8's, which lacks zstd
-        # support), while .tar.zst stays as a smaller/faster option for
-        # hosts that do support it.
-        shell: bash
-        run: |
-          set -eux
-          VERSION="${GITHUB_REF_NAME#v}"
-          TARGET="x86_64-unknown-linux-gnu"
-          mkdir -p dist
-          tar -czf "dist/osquery-sys-${VERSION}-${TARGET}.tar.gz" -C pkg .
-          tar --zstd -cf "dist/osquery-sys-${VERSION}-${TARGET}.tar.zst" -C pkg .
-          for fmt in tar.gz tar.zst; do
-            sha256sum "dist/osquery-sys-${VERSION}-${TARGET}.${fmt}" \
-              | awk '{print $1}' > "dist/osquery-sys-${VERSION}-${TARGET}.${fmt}.sha256"
-          done
+        run: bash .github/scripts/package-bundle.sh x86_64-unknown-linux-gnu
 
       - uses: actions/upload-artifact@v7
         with:
@@ -82,8 +114,8 @@ jobs:
 
   build-linux-arm64:
     name: Build prebuilt bundle (Linux aarch64)
-    # GitHub's native arm64-hosted runner (GA for public/private repos) --
-    # a real aarch64 host, not emulation.
+    needs: prepare
+    # GitHub's native arm64-hosted runner -- a real aarch64 host.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 240
     steps:
@@ -93,36 +125,23 @@ jobs:
         uses: actions/cache@v6
         with:
           path: target/debug/osquery-sys
-          key: osquery-sys-linux-arm64-${{ hashFiles('osquery-sys/build.rs') }}
+          key: osquery-sys-linux-arm64-${{ hashFiles('osquery-sys/build.rs', 'osquery-sys/patches/**') }}
 
       - name: Build osquery-sys and stage the prebuilt bundle
-        # manylinux_2_34, not manylinux2014 like the x86_64 job above (see
-        # ci.yml's aarch64 job for why) -- so the shipped aarch64 artifact's
-        # glibc floor (2.34) is considerably newer than x86_64's (2.17).
-        # Same container as ci.yml's aarch64 job, so CI exercises what ships.
+        # manylinux_2_34, not manylinux2014 (see ci.yml's aarch64 job): the
+        # aarch64 artifact's glibc floor is 2.34. Same container as CI.
         run: |
           docker run --rm \
             -v "${{ github.workspace }}:${{ github.workspace }}" \
             -w "${{ github.workspace }}" \
+            -e OSQUERY_SYS_FORCE_SOURCE_BUILD \
             -e OSQUERY_SYS_PACKAGE_DIR="${{ github.workspace }}/pkg" \
             quay.io/pypa/manylinux_2_34_aarch64 \
             bash .github/scripts/manylinux-entrypoint.sh \
             cargo build --workspace -vv
 
       - name: Package and hash the bundle
-        # See the x86_64 job's own comment above for why both formats.
-        shell: bash
-        run: |
-          set -eux
-          VERSION="${GITHUB_REF_NAME#v}"
-          TARGET="aarch64-unknown-linux-gnu"
-          mkdir -p dist
-          tar -czf "dist/osquery-sys-${VERSION}-${TARGET}.tar.gz" -C pkg .
-          tar --zstd -cf "dist/osquery-sys-${VERSION}-${TARGET}.tar.zst" -C pkg .
-          for fmt in tar.gz tar.zst; do
-            sha256sum "dist/osquery-sys-${VERSION}-${TARGET}.${fmt}" \
-              | awk '{print $1}' > "dist/osquery-sys-${VERSION}-${TARGET}.${fmt}.sha256"
-          done
+        run: bash .github/scripts/package-bundle.sh aarch64-unknown-linux-gnu
 
       - uses: actions/upload-artifact@v7
         with:
@@ -131,6 +150,7 @@ jobs:
 
   build-macos:
     name: Build prebuilt bundle (macOS aarch64)
+    needs: prepare
     runs-on: macos-26
     timeout-minutes: 240
     steps:
@@ -145,7 +165,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: target/debug/osquery-sys
-          key: osquery-sys-macos-${{ hashFiles('osquery-sys/build.rs') }}
+          key: osquery-sys-macos-${{ hashFiles('osquery-sys/build.rs', 'osquery-sys/patches/**') }}
 
       - name: Build osquery-sys and stage the prebuilt bundle
         env:
@@ -153,19 +173,7 @@ jobs:
         run: cargo build --workspace -vv
 
       - name: Package and hash the bundle
-        # See the x86_64 Linux job's own comment for why both formats.
-        shell: bash
-        run: |
-          set -eux
-          VERSION="${GITHUB_REF_NAME#v}"
-          TARGET="aarch64-apple-darwin"
-          mkdir -p dist
-          tar -czf "dist/osquery-sys-${VERSION}-${TARGET}.tar.gz" -C pkg .
-          tar --zstd -cf "dist/osquery-sys-${VERSION}-${TARGET}.tar.zst" -C pkg .
-          for fmt in tar.gz tar.zst; do
-            shasum -a 256 "dist/osquery-sys-${VERSION}-${TARGET}.${fmt}" \
-              | awk '{print $1}' > "dist/osquery-sys-${VERSION}-${TARGET}.${fmt}.sha256"
-          done
+        run: bash .github/scripts/package-bundle.sh aarch64-apple-darwin
 
       - uses: actions/upload-artifact@v7
         with:
@@ -174,12 +182,12 @@ jobs:
 
   build-windows:
     name: Build prebuilt bundle (Windows x86_64)
+    needs: prepare
     runs-on: windows-latest
     timeout-minutes: 240
     env:
-      # See ci.yml's Windows job for why this is also set as a real env
-      # var and not left to .cargo/config.toml alone (that action's own
-      # `target/` cache key hashes the RUSTFLAGS env var specifically).
+      # See ci.yml's Windows job for why this is also set as a real env var
+      # and not left to .cargo/config.toml alone.
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - name: Enable long paths in git
@@ -205,7 +213,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: target/debug/osquery-sys
-          key: osquery-sys-windows-${{ hashFiles('osquery-sys/build.rs') }}
+          key: osquery-sys-windows-${{ hashFiles('osquery-sys/build.rs', 'osquery-sys/patches/**') }}
 
       - name: Build osquery-sys and stage the prebuilt bundle
         env:
@@ -213,40 +221,28 @@ jobs:
         run: cargo build --workspace -vv
 
       - name: Package and hash the bundle
-        # See the x86_64 Linux job's own comment for why both formats.
-        shell: pwsh
-        run: |
-          $version = $env:GITHUB_REF_NAME -replace '^v', ''
-          $target = "x86_64-pc-windows-msvc"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          tar -czf "dist/osquery-sys-$version-$target.tar.gz" -C pkg .
-          tar --zstd -cf "dist/osquery-sys-$version-$target.tar.zst" -C pkg .
-          foreach ($fmt in "tar.gz", "tar.zst") {
-            $hash = (Get-FileHash "dist/osquery-sys-$version-$target.$fmt" -Algorithm SHA256).Hash.ToLower()
-            Set-Content -Path "dist/osquery-sys-$version-$target.$fmt.sha256" -Value $hash -NoNewline
-          }
+        # Git Bash; its tar is GNU tar (zstd-capable via the runner's zstd).
+        shell: bash
+        run: bash .github/scripts/package-bundle.sh x86_64-pc-windows-msvc
 
       - uses: actions/upload-artifact@v7
         with:
           name: prebuilt-x86_64-pc-windows-msvc
           path: dist/*
 
-  finalize:
-    name: Commit checksums, upload release, verify, publish
-    needs: [build-linux, build-linux-arm64, build-macos, build-windows]
+  release:
+    name: Commit version + checksums, tag, publish release
+    needs: [prepare, build-linux, build-linux-arm64, build-macos, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
         with:
-          # The checksums-file commit below lands on main's current tip,
-          # not the tagged commit specifically -- recording a version's
-          # bundle hashes doesn't need to be tied to that exact tree, and
-          # trying to push directly onto a historical tagged commit isn't
-          # meaningfully different from "make a new commit on top of main"
-          # anyway.
-          ref: main
+          # The exact commit the bundles were built from; the release commit
+          # goes directly on top of it.
+          ref: ${{ github.sha }}
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v8
         with:
@@ -254,18 +250,54 @@ jobs:
           pattern: prebuilt-*
           merge-multiple: true
 
-      - name: Update prebuilt-checksums.v1
+      - name: Verify every bundle against its recorded hash
         shell: bash
         run: |
-          set -eux
-          VERSION="${GITHUB_REF_NAME#v}"
-          CHECKSUMS="osquery-sys/prebuilt-checksums.v1"
+          set -euo pipefail
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc; do
             for fmt in tar.gz tar.zst; do
-              hash=$(cat "dist/osquery-sys-${VERSION}-${target}.${fmt}.sha256")
-              # Drop any existing line for this exact target+format (e.g.
-              # re-tagging the same version after fixing a release
-              # problem), then append the freshly computed one.
+              file="dist/osquery-sys-${VERSION}-${target}.${fmt}"
+              expected=$(tr -d '[:space:]' < "${file}.sha256")
+              actual=$(sha256sum "$file" | awk '{print $1}')
+              if [ "$expected" != "$actual" ]; then
+                echo "::error::${file}: hash mismatch (expected $expected, got $actual)"
+                exit 1
+              fi
+            done
+          done
+
+      - name: Commit version bump + checksums, tag, push
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHECKSUMS="osquery-sys/prebuilt-checksums.v1"
+
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
+            # Re-run after a later step failed: the release commit is
+            # already tagged and pushed. Only continue if its checksums are
+            # the ones for these bundles.
+            echo "Tag v$VERSION already exists; verifying its checksums"
+            git fetch --no-tags origin "refs/tags/v$VERSION:refs/tags/v$VERSION"
+            git show "v$VERSION:$CHECKSUMS" > tagged-checksums
+            for f in dist/*.sha256; do
+              base=$(basename "$f" .sha256)          # osquery-sys-<ver>-<target>.<fmt>
+              rest=${base#"osquery-sys-${VERSION}-"} # <target>.<fmt>
+              fmt=${rest#*.}; target=${rest%%.*}
+              hash=$(tr -d '[:space:]' < "$f")
+              if ! grep -qx "${target}	${fmt}	${hash}" tagged-checksums; then
+                echo "::error::v$VERSION's $CHECKSUMS doesn't match the built $base -- not releasing these bundles."
+                exit 1
+              fi
+            done
+            exit 0
+          fi
+
+          bash .github/scripts/bump-version.sh "$VERSION"
+
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc; do
+            for fmt in tar.gz tar.zst; do
+              hash=$(tr -d '[:space:]' < "dist/osquery-sys-${VERSION}-${target}.${fmt}.sha256")
+              # One line per target+format: drop the previous release's.
               grep -v "^${target}	${fmt}	" "$CHECKSUMS" > "${CHECKSUMS}.tmp" || true
               mv "${CHECKSUMS}.tmp" "$CHECKSUMS"
               printf '%s\t%s\t%s\n' "$target" "$fmt" "$hash" >> "$CHECKSUMS"
@@ -273,59 +305,71 @@ jobs:
           done
           cat "$CHECKSUMS"
 
-      - name: Commit checksums
-        run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add osquery-sys/prebuilt-checksums.v1
-          git commit -m "Record prebuilt bundle checksums for ${{ github.ref_name }}"
-          git push origin HEAD:main
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml test/Cargo.toml "$CHECKSUMS"
+          git commit -m "release v$VERSION" \
+            -m "Bump version to $VERSION and record prebuilt bundle checksums."
+          git tag -a "v$VERSION" -m "v$VERSION"
 
-      - name: Create draft release and upload bundles
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "${{ github.ref_name }}" \
-            --draft --generate-notes \
-            dist/osquery-sys-*.tar.gz dist/osquery-sys-*.tar.zst
+          # Atomic: main and the tag move together or not at all. Rejected
+          # (non-fast-forward) if main moved since this run was dispatched;
+          # the bundles were built from the old tip, so re-run from new main.
+          if ! git push --atomic origin "HEAD:refs/heads/main" "refs/tags/v$VERSION"; then
+            echo "::error::Push rejected -- main probably moved since this release was dispatched. Nothing was tagged; re-run the workflow from the current main."
+            exit 1
+          fi
 
-      - name: Self-verify uploaded assets before publishing
-        # Re-download each just-uploaded asset (gh CLI can read draft
-        # release assets with the workflow's own token, same as a
-        # published one) and compare against the hash computed from the
-        # exact bytes we uploaded -- catches a broken/corrupted upload
-        # immediately, in CI, rather than relying on a consumer's own
-        # build.rs eventually noticing a checksum mismatch.
+      - name: Create release and upload bundles
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          set -eux
-          VERSION="${GITHUB_REF_NAME#v}"
-          rm -rf verify && mkdir verify
-          gh release download "${{ github.ref_name }}" --dir verify --pattern "*.tar.gz" --pattern "*.tar.zst"
-          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc; do
-            for fmt in tar.gz tar.zst; do
-              expected=$(cat "dist/osquery-sys-${VERSION}-${target}.${fmt}.sha256")
-              actual=$(sha256sum "verify/osquery-sys-${VERSION}-${target}.${fmt}" | awk '{print $1}')
-              if [ "$expected" != "$actual" ]; then
-                echo "::error::Uploaded asset for ${target} (${fmt}) does not match its computed hash (expected $expected, got $actual) -- NOT publishing the release."
-                exit 1
-              fi
-            done
-          done
+          set -euo pipefail
+          if gh release view "v$VERSION" --json isDraft --jq .isDraft > release-state 2>/dev/null; then
+            if [ "$(cat release-state)" = "false" ]; then
+              echo "Release v$VERSION is already published; nothing to do."
+              exit 0
+            fi
+            gh release upload "v$VERSION" --clobber dist/osquery-sys-*.tar.gz dist/osquery-sys-*.tar.zst
+          else
+            gh release create "v$VERSION" --verify-tag --draft --generate-notes \
+              --title "v$VERSION" \
+              dist/osquery-sys-*.tar.gz dist/osquery-sys-*.tar.zst
+          fi
 
-      - name: Publish the release
+      - name: Verify uploaded assets, then publish
+        # Re-download every asset and compare against the hashes of the
+        # bytes we uploaded, so a broken upload fails here rather than in a
+        # consumer's build.rs.
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release edit "${{ github.ref_name }}" --draft=false
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(gh release view "v$VERSION" --json isDraft --jq .isDraft)" = "false" ]; then
+            exit 0
+          fi
+          rm -rf verify && mkdir verify
+          gh release download "v$VERSION" --dir verify --pattern "*.tar.gz" --pattern "*.tar.zst"
+          for f in dist/*.sha256; do
+            base=$(basename "$f" .sha256)
+            expected=$(tr -d '[:space:]' < "$f")
+            actual=$(sha256sum "verify/$base" | awk '{print $1}')
+            if [ "$expected" != "$actual" ]; then
+              echo "::error::Uploaded $base doesn't match its hash (expected $expected, got $actual) -- leaving the release as a draft."
+              exit 1
+            fi
+          done
+          gh release edit "v$VERSION" --draft=false --latest
 
       # - name: cargo publish
       #   # Requires a CARGO_REGISTRY_TOKEN repo secret (crates.io API token
-      #   # with publish rights for both crates) -- a one-time manual setup
-      #   # step, not something this workflow can configure itself.
+      #   # with publish rights for both crates). Runs from the tagged
+      #   # commit, which carries the matching checksums.
       #   env:
       #     CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
       #   run: |
-      #     cargo publish -p osquery-sys --locked
-      #     cargo publish -p osquery --locked
+      #     git checkout "v$VERSION"
+      #     cargo publish -p osquery-sys
+      #     cargo publish -p osquery
