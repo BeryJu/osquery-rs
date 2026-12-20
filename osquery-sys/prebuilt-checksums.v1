@@ -26,11 +26,11 @@
 # build with an informational cargo:warning rather than a hard error, since
 # "no prebuilt exists yet for this crate version" isn't a release-process
 # bug, just the initial/pre-release state.
-x86_64-unknown-linux-gnu	tar.gz	3555308abe0fee2df7fb9c9cfcc70e2e68c11cb3f4ac4818c98c1d731ec091eb
-x86_64-unknown-linux-gnu	tar.zst	ad51d6d831c6747a8ff7c241474923528878ccee16a5bf7e57687ebaf9c0e0df
-aarch64-unknown-linux-gnu	tar.gz	754d0a12a41cd2ba8dc5814129f779a388718f46e30cf3f728e1542f80e379a6
-aarch64-unknown-linux-gnu	tar.zst	d014553e6a9bbbc8afd2c683b15a8b61dc49a27fe270fe6fbc68356f96128706
-aarch64-apple-darwin	tar.gz	c7ca12abb4a5419be22b8383c0b90d9dc38e25f19d11d4ea612a4254a5bbf4a3
-aarch64-apple-darwin	tar.zst	1e81922b198b997ce9dc22456949ee04ffb6247ed6ca4132ec2820ffc3012c4b
-x86_64-pc-windows-msvc	tar.gz	f6ef6b7c64d068298a4deff3184125e99ccce74426dd8ac34aaf79db5dbf3622
-x86_64-pc-windows-msvc	tar.zst	3213b462a3187b0c60b8c9f41d6d8e17d16da5c17635f36b606fe91d592cece0
+x86_64-unknown-linux-gnu	tar.gz	a86f477332638ceb43e81d0c7018bf5f584d2111c14cf5ba4490cf0e80ae9db5
+x86_64-unknown-linux-gnu	tar.zst	4dfe0e766adc348a6a906e81540b2a4befadfe1bb43730b0d232b7d2cdaeda58
+aarch64-unknown-linux-gnu	tar.gz	2d31b678db3f2b15fa99924fe6c46aa1b908f0321d22ad31eade2c1fc18dc17f
+aarch64-unknown-linux-gnu	tar.zst	f5cfa28a3566635e218a68cc7f1232cd54471dbbd7a1d4ef20b703e206837313
+aarch64-apple-darwin	tar.gz	e33518b011379987e5bbaf390b9b524f455e65bf1e8b72c6e360ec1c4cc83ea9
+aarch64-apple-darwin	tar.zst	d8b85d241e9940405c0f53436abdfd343db4424d895ed0ef3eb4bfb129656b82
+x86_64-pc-windows-msvc	tar.gz	0424d681d11e04f7b1e4544fe3180b1617ca9d0104781b498a8d5410ee2a3566
+x86_64-pc-windows-msvc	tar.zst	fc0fae338f73873a317e790d4b4e225f418bc0491f9a0f7ce7cac553b595c5d5
