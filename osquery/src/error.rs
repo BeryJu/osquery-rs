@@ -8,6 +8,12 @@ pub enum OsqueryError {
     #[error("osquery embed runtime has not been started")]
     NotInitialized,
 
+    #[error("invalid osquery config: {message}")]
+    InvalidConfig { message: String },
+
+    #[error("invalid osquery flag: {message}")]
+    InvalidFlag { message: String },
+
     #[error("query failed: {message}")]
     QueryFailed { message: String },
 

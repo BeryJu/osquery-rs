@@ -23,6 +23,8 @@ enum osquery_embed_status {
   OSQUERY_EMBED_QUERY_FAILED = 3,
   OSQUERY_EMBED_EXCEPTION = 4,
   OSQUERY_EMBED_UNKNOWN = 5,
+  OSQUERY_EMBED_INVALID_CONFIG = 6,
+  OSQUERY_EMBED_INVALID_FLAG = 7,
 };
 
 // Starts the embedded osquery runtime: constructs an osquery::Initializer in
@@ -40,12 +42,48 @@ int32_t osquery_embed_shutdown(void);
 // Runs a SQL query in-process and returns the results as a JSON array string
 // (one object per row, string-valued fields) via *out_json/*out_len. On
 // success returns OSQUERY_EMBED_OK and *out_json is a NUL-terminated buffer
-// owned by the caller (free with osquery_embed_free_string). On failure,
-// *out_json may still be set to a JSON error envelope, or left NULL.
+// owned by the caller (free with osquery_embed_free_string). On
+// OSQUERY_EMBED_QUERY_FAILED or OSQUERY_EMBED_EXCEPTION, *out_json is set
+// (when allocation succeeds) to a properly escaped `{"error": "<message>"}`
+// envelope; it is left NULL for any other status. Returns
+// OSQUERY_EMBED_NOT_INITIALIZED before init and after shutdown.
 int32_t osquery_embed_query(const char* sql,
                             size_t sql_len,
                             char** out_json,
                             size_t* out_len);
+
+// Sets the osquery configuration served by the embedded runtime's config
+// plugin: a JSON object in osquery's config format ("options", "views",
+// "auto_table_construction", "decorators", "yara", ...; `#`/`//` comment
+// lines allowed, as in osquery.conf). Scheduled queries/packs are accepted
+// but never run -- there is no scheduler in an embedded runtime.
+//
+// Before osquery_embed_init: validated and stored, applied during startup.
+// After init: applied immediately through osquery's own config update path.
+// Returns OSQUERY_EMBED_INVALID_CONFIG with *out_json set to an error
+// envelope (as in osquery_embed_query) if the JSON doesn't parse or osquery
+// rejects it, and OSQUERY_EMBED_NOT_INITIALIZED after shutdown.
+int32_t osquery_embed_set_config(const char* json,
+                                 size_t json_len,
+                                 char** out_json,
+                                 size_t* out_len);
+
+// Sets an osquery flag (by name, without leading dashes) for the embedded
+// runtime to start with -- including CLI-only flags such as
+// `disable_tables`/`enable_tables` that a config's "options" can't set.
+// Only before osquery_embed_init (OSQUERY_EMBED_ALREADY_INITIALIZED after).
+// Returns OSQUERY_EMBED_INVALID_FLAG with an error envelope in *out_json if
+// the name isn't an osquery flag, the value doesn't parse for its type, or
+// the flag is reserved by the embedded runtime (embedded,
+// disable_extensions, config_plugin, logger_plugin, S, D, daemonize).
+// Values the embedded runtime forces during startup (e.g.
+// disable_events, disable_watchdog in shell mode) still win.
+int32_t osquery_embed_set_flag(const char* name,
+                               size_t name_len,
+                               const char* value,
+                               size_t value_len,
+                               char** out_json,
+                               size_t* out_len);
 
 // Frees a buffer previously returned via an out_json parameter above.
 void osquery_embed_free_string(char* ptr);

@@ -52,6 +52,64 @@ in `osquery-sys/build.rs`). Expect iteration.
   `.shutdown()`, `Drop`, typed errors. Depend on this crate, not
   `osquery-sys`, unless you have a specific reason not to.
 
+## Configuration
+
+`OsqueryInstance::start()` runs with an empty config and default flags.
+`OsqueryInstance::builder()` takes an osquery config (osquery's own JSON
+format) and startup flags:
+
+```rust
+let osquery = OsqueryInstance::builder()
+    .config(r#"{
+      "options": { "table_delay": 10 },
+      "views": { "root_procs": "SELECT pid, name FROM processes WHERE uid = 0" }
+    }"#)
+    // CLI-only flags (a config's "options" can't set these):
+    .flag("disable_tables", "curl,curl_certificate")
+    .start()?;
+osquery.set_config(r#"{ "options": { "table_delay": 20 } }"#)?; // at runtime
+```
+
+- **Config**: `options` (non-CLI flags), `views`, `auto_table_construction`,
+  `decorators`, `yara` and `file_paths` are honored; `#`/`//` comment lines
+  are allowed. `schedule`/`packs` are accepted but never run, since nothing
+  starts osquery's scheduler in-process. Each config replaces the previous
+  one. Invalid JSON, or a config osquery rejects, returns
+  `OsqueryError::InvalidConfig`.
+- **Flags**: any osquery flag by name, set before startup. Unknown flags,
+  values that don't parse, and flags the embedded runtime reserves
+  (`embedded`, `disable_extensions`, `config_plugin`, `logger_plugin`, `S`,
+  `D`, `daemonize`) return `OsqueryError::InvalidFlag`. They're never
+  passed through gflags' argv parsing, which would `exit()` the process on
+  an unknown flag or `--help`. Values the embedded runtime forces at
+  startup (e.g. `disable_events`, `disable_watchdog`) still win.
+- A config or flag error doesn't use up the process's one start.
+- The host's own `/etc/osquery/osquery.conf` and `osquery.flags.default`
+  are never read.
+
+### What's enabled by default
+
+Active plugins (from `osquery_registry`, Linux, osquery 5.23.1):
+
+| Registry | Active | Registered but inactive |
+|---|---|---|
+| config | `rust_bridge` (this crate) | `filesystem`, `tls`, `update` |
+| logger | `rust_bridge` (this crate, forwards to `log`) | `filesystem`, `kafka_producer`, `stdout`, `syslog`, `tls` |
+| database | `ephemeral` (in-memory) | `rocksdb`, `sqlite` |
+| config_parser | `auto_constructed_tables`, `decorators`, `events`, `feature_vectors`, `file_paths`, `kafka_topics`, `logger`, `options`, `prometheus_targets`, `views`, `yara` | |
+| sql | `sql` | |
+| distributed, enroll | `tls` (selected, but idle: `disable_distributed=true` and no TLS plugin is in use) | |
+| numeric_monitoring | `filesystem` (selected, but idle: `enable_numeric_monitoring=false`) | |
+| event_publisher / event_subscriber | none (`disable_events=true`) | `auditeventpublisher`, `inotify`, `syslog`, `udev` / 11 `*_events` subscribers |
+
+Also off: extensions (no socket), carver, audit, watchdog, config refresh.
+All 154 Linux tables are queryable, including some that reach the network
+(`curl`, `curl_certificate`, `azure_instance_*`, `ycloud_instance_metadata`,
+`prometheus_metrics`) or read sensitive files as the process's user
+(`shadow`, `file`, `hash`, `shell_history`, `yara_*`, `carves`). If you run
+SQL you don't fully control, turn them off with the `disable_tables` flag
+(or allow-list with `enable_tables`), as in the example above.
+
 ## Build requirements
 
 This crate has no vendored submodule and no special repo layout
@@ -108,7 +166,7 @@ then builds it from source. That build:
   needs -- boost, thrift, rocksdb, sqlite, openssl, zstd, glog, gflags,
   ...). This is not expected to work in a network-sandboxed build
   environment (e.g. docs.rs); see "Known limitations" below.
-- requires CMake >= 3.21.4, Python 3, and (per osquery's own build docs) a
+- requires CMake >= 3.21.4 (>= 3.25 from osquery 5.25.0), Python 3, and (per osquery's own build docs) a
   supported compiler toolchain;
 - compiles dozens of third-party dependencies plus osquery's own large C++
   codebase, and can take a long time (potentially hours) on first build;
@@ -155,6 +213,36 @@ by default it looks at `/usr/local/osquery-toolchain`
   nested paths -- these overflow Windows' filesystem path-length limits
   regardless of when they're fetched, and broke Windows CI outright before
   this was added.
+
+**osquery source patches** (`osquery-sys/patches/`, applied with
+`git apply` by `apply_osquery_patches` in `build.rs` on both the
+from-source and prebuilt paths; idempotent, and a hard error if a patch no
+longer applies after an `OSQUERY_TAG` bump):
+
+- `0001-init-embedded-mode.patch` adds a CLI-only `--embedded` flag, which
+  the shim always passes. It stops `osquery::Initializer` from installing
+  SIGTERM/SIGINT/SIGUSR1 handlers over the host's, and skips `initShell()`
+  (no `~/.osquery` or predictable `/tmp/osquery-<n>` directory, no shell
+  database, extensions forced off). It also keeps logging enabled, which
+  shell mode otherwise force-disables -- without that, the `rust_bridge`
+  logger plugin is never activated and osquery's status logs go to glog's
+  stderr instead of the `log` crate.
+- `0002-sysctl-drop-removed-syscall.patch` removes the numeric-OID
+  `sysctl(2)` lookup from the Linux `system_controls` table (syscall gone
+  since Linux 5.5, wrapper gone since glibc 2.32). Name lookups still read
+  `/proc/sys`. This replaces the old link-order-sensitive `sysctl()` stub.
+
+The shim also passes `--flagfile=` (so the host's
+`/etc/osquery/osquery.flags.default` is never auto-loaded) and
+`--config_plugin=rust_bridge` (an empty in-memory config instead of the
+host's `/etc/osquery/osquery.conf`).
+
+`build.rs` records the applied patch set (a hash) in
+`.osquery-sys-patches` in both the source and build directories. When it
+changes, the patched files are reset to the pinned tag, all patches are
+reapplied, and osquery is rebuilt incrementally. Changing a patch changes
+the osquery build, so it needs new prebuilt bundles (a release). CI's native-build cache key hashes
+`osquery-sys/patches/**` along with `build.rs`.
 
 **Known local patches / environment fixes:**
 
@@ -285,8 +373,8 @@ bump the version by hand beforehand.
   data is fundamentally `map<string,string>` per row, so nothing richer is
   lost by this, and it keeps the entire FFI surface to four `extern "C"`
   functions (see `osquery-sys/shim/shim.h`).
-- **Singleton lifecycle**: `osquery::Initializer` installs process-wide
-  signal handlers and was not designed to be constructed/destroyed more
+- **Singleton lifecycle**: `osquery::Initializer` relies on one-shot
+  global state (gflags, glog) and was not designed to be constructed/destroyed more
   than once, so `OsqueryInstance` enforces at most one instance ever, for
   the lifetime of the process (see `osquery/src/instance.rs`).
 - **The final Rust binary links with the system's default linker driver,
@@ -304,10 +392,8 @@ bump the version by hand beforehand.
   by absolute path, appended at the very end of the link item list rather
   than left in their original early position, since GNU ld only pulls a
   static archive's members in if something already needs them at the
-  point it's processed. A one-line `sysctl()` stub (`shim/compat_stubs.cpp`,
-  its own tiny archive for the same end-of-list reason) papers over one
-  specific table's use of a glibc function removed in 2.30+ that we don't
-  exercise for SQL queries.
+  point it's processed. osquery's one use of glibc's removed `sysctl()`
+  wrapper is patched out at the source (see "osquery source patches").
 - **Link info is emitted as native, transitively-propagating Cargo
   directives, not raw passthrough flags**: `cargo:rustc-link-lib`/
   `cargo:rustc-link-search` (unlike `cargo:rustc-link-arg`, which only

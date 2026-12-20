@@ -58,6 +58,22 @@ use std::process::Command;
 const OSQUERY_TAG: &str = "5.23.1";
 const OSQUERY_REPO_URL: &str = "https://github.com/osquery/osquery.git";
 
+/// Patches applied to osquery's own sources (`git apply`, in order) on every
+/// build path -- see README's "osquery source patches". Embedded rather than read from disk
+/// at build time so a published crate can't silently ship without them.
+/// CI's native-build cache keys hash `osquery-sys/patches/**` alongside this
+/// file, so editing a patch invalidates cached builds.
+const OSQUERY_PATCHES: &[(&str, &str)] = &[
+    (
+        "0001-init-embedded-mode.patch",
+        include_str!("patches/0001-init-embedded-mode.patch"),
+    ),
+    (
+        "0002-sysctl-drop-removed-syscall.patch",
+        include_str!("patches/0002-sysctl-drop-removed-syscall.patch"),
+    ),
+];
+
 /// Target triples this crate ships a prebuilt bundle for -- exactly the
 /// four target triples `.github/workflows/release.yml` builds. Anything
 /// else (e.g. `x86_64-apple-darwin`, `aarch64-unknown-linux-musl`)
@@ -142,6 +158,7 @@ fn main() {
     }
 
     let freshly_cloned = ensure_osquery_source(&src_dir);
+    apply_osquery_patches(&src_dir);
 
     // A build_dir left over from a *different* source checkout would still
     // have a real osqueryd + link.txt sitting in it, but its flags.make/
@@ -157,9 +174,17 @@ fn main() {
             .unwrap_or_else(|e| panic!("failed to remove stale {}: {e}", build_dir.display()));
     }
 
+    // An osqueryd built before the current patch set (patches added or
+    // edited since) must be rebuilt; CMake's incremental build picks up the
+    // re-patched sources.
+    let build_stamp = build_dir.join(PATCH_STAMP_FILE);
+    let patches_current =
+        fs::read_to_string(&build_stamp).is_ok_and(|stamp| stamp == patch_set_stamp());
     let osqueryd_path = find_osqueryd(&build_dir);
-    if osqueryd_path.is_none() {
+    if osqueryd_path.is_none() || !patches_current {
         configure_and_build(&src_dir, &build_dir);
+        fs::write(&build_stamp, patch_set_stamp())
+            .unwrap_or_else(|e| panic!("failed to write {}: {e}", build_stamp.display()));
     }
     let osqueryd_path =
         find_osqueryd(&build_dir).expect("osqueryd was not produced by the configured build");
@@ -191,11 +216,7 @@ fn main() {
         .expect("could not find osquery_core's CMake-generated flags.make");
 
     // If OSQUERY_SYS_PACKAGE_DIR is set (only ever done by the release CI
-    // workflow), stage a prebuilt bundle from exactly this build's outputs
-    // *before* compat_stubs gets appended below -- a consumer's build.rs
-    // recompiles compat_stubs (and the rest of the shim) fresh locally
-    // every time regardless of whether it took the prebuilt path, so the
-    // packaged manifest shouldn't include it.
+    // workflow), stage a prebuilt bundle from exactly this build's outputs.
     if let Some(package_dir) = env::var_os("OSQUERY_SYS_PACKAGE_DIR") {
         stage_prebuilt_package(
             Path::new(&package_dir),
@@ -209,17 +230,6 @@ fn main() {
         );
     }
 
-    // Must come after append_linux_default_linker_items (which itself
-    // appends libc++/libc++abi/compiler-rt) so this is truly last -- see
-    // compat_stubs.cpp for why it needs to be.
-    items.push(link_item_for_archive(
-        &compile_compat_stubs(&shim_dir, &cxx_compiler),
-        false,
-    ));
-    // Applied after compat_stubs is pushed (not before, as an earlier
-    // version of this workaround did) -- see force_whole_archive_workaround's
-    // own doc comment for why compat_stubs specifically needs
-    // .cargo_metadata(false) on its cc::Build for this to be safe.
     force_whole_archive_workaround(&mut items);
 
     emit_link_items(&items);
@@ -235,10 +245,6 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", shim_dir.join("shim.h").display());
     println!("cargo:rerun-if-changed={}", shim_dir.join("shim.cpp").display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        shim_dir.join("compat_stubs.cpp").display()
-    );
 }
 
 enum PrebuiltAttempt {
@@ -287,6 +293,9 @@ fn try_prebuilt(cache_root: &Path, src_dir: &Path, shim_dir: &Path) -> PrebuiltA
     // clone (seconds), not the CMake configure+build of it (hours), which
     // is the actual cost this path exists to skip.
     ensure_osquery_source(src_dir);
+    // Only headers are compiled from this tree on the prebuilt path, but
+    // the source/build cache is shared with the from-source path.
+    apply_osquery_patches(src_dir);
 
     let manifest_path = bundle_dir.join("manifest.v1");
     let manifest_text = fs::read_to_string(&manifest_path)
@@ -302,13 +311,6 @@ fn try_prebuilt(cache_root: &Path, src_dir: &Path, shim_dir: &Path) -> PrebuiltA
     let (cxx_compiler, sysroot) = resolve_prebuilt_compiler(&manifest);
 
     let mut items = manifest.items;
-    // Recompiled fresh locally every time, prebuilt path or not -- see
-    // stage_prebuilt_package's own doc comment for why this (and the rest
-    // of the shim) is never itself part of the bundle.
-    items.push(link_item_for_archive(
-        &compile_compat_stubs(shim_dir, &cxx_compiler),
-        false,
-    ));
     force_whole_archive_workaround(&mut items);
     emit_link_items(&items);
 
@@ -323,10 +325,6 @@ fn try_prebuilt(cache_root: &Path, src_dir: &Path, shim_dir: &Path) -> PrebuiltA
 
     println!("cargo:rerun-if-changed={}", shim_dir.join("shim.h").display());
     println!("cargo:rerun-if-changed={}", shim_dir.join("shim.cpp").display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        shim_dir.join("compat_stubs.cpp").display()
-    );
 
     PrebuiltAttempt::Used
 }
@@ -606,7 +604,7 @@ fn parse_manifest(contents: &str, bundle_dir: &Path) -> PrebuiltManifest {
 /// manifest describing them."
 ///
 /// Also deliberately does NOT bundle the shim's own compiled archives
-/// (`libosquery_embed_shim.a`, `libosquery_embed_compat_stubs.a`/.lib) --
+/// (`libosquery_embed_shim.a`/.lib) --
 /// those get recompiled fresh, locally, on every consumer build regardless
 /// of whether the prebuilt path was used, both because it's fast (a
 /// handful of small files via the ordinary `cc` crate) and because a
@@ -843,6 +841,140 @@ fn ensure_osquery_source(dest: &Path) -> bool {
         .arg(dest);
     run(&mut clone, "git clone osquery");
     true
+}
+
+/// Name of the stamp file recording which patch set (see `patch_set_stamp`)
+/// a source checkout or build directory was last patched/built with.
+const PATCH_STAMP_FILE: &str = ".osquery-sys-patches";
+
+/// `OSQUERY_PATCHES` with line endings normalized to LF. A Windows checkout
+/// with `core.autocrlf=true` (the GitHub Windows runners' default) turns
+/// the patch files CRLF, which `git apply` rejects against LF sources --
+/// and the `+++ b/<path>` headers would carry a trailing `\r`.
+/// `.gitattributes` also marks them `-text`; this covers checkouts or
+/// packaged crates made without it.
+fn osquery_patches() -> Vec<(&'static str, String)> {
+    OSQUERY_PATCHES
+        .iter()
+        .map(|(name, patch)| (*name, patch.replace("\r\n", "\n")))
+        .collect()
+}
+
+/// SHA-256 over every `OSQUERY_PATCHES` entry, in order.
+fn patch_set_stamp() -> String {
+    let mut all = String::new();
+    for (name, patch) in osquery_patches() {
+        all.push_str(name);
+        all.push('\0');
+        all.push_str(&patch);
+        all.push('\0');
+    }
+    sha256_hex(all.as_bytes())
+}
+
+/// Applies `OSQUERY_PATCHES` to the osquery checkout. A stamp file records
+/// the applied patch set, so this is a no-op on an already-patched checkout.
+/// When the patch set changed (a patch was added or edited), every file a
+/// patch touches is reset to the pinned tag's version first (`git checkout
+/// HEAD -- <files>`), then all patches are applied fresh. A patch that
+/// doesn't apply is a hard error -- osquery's sources moved and the patch
+/// needs refreshing.
+fn apply_osquery_patches(src_dir: &Path) {
+    let stamp_path = src_dir.join(PATCH_STAMP_FILE);
+    let stamp = patch_set_stamp();
+    if fs::read_to_string(&stamp_path).is_ok_and(|s| s == stamp) {
+        return;
+    }
+
+    // Drop the stamp first: if anything below fails (reset done, apply
+    // panics), the next run must retry instead of trusting a stale stamp
+    // on an unpatched tree.
+    match fs::remove_file(&stamp_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("failed to remove {}: {e}", stamp_path.display()),
+    }
+
+    let patches = osquery_patches();
+    let files: Vec<&str> = patches
+        .iter()
+        .flat_map(|(_, patch)| patch_target_files(patch))
+        .collect();
+    // Undo whatever an older patch set left behind. Fails harmlessly on a
+    // fresh clone with nothing to undo, or an OSQUERY_SYS_SRC_DIR that isn't
+    // a git checkout (the apply below then reports any conflict).
+    let _ = git(src_dir)
+        .args(["checkout", "HEAD", "--"])
+        .args(&files)
+        .status();
+
+    // Windows checkouts can come back CRLF (see
+    // patch_boost_mpl_enum_constexpr_conversion); patches are LF.
+    for file in &files {
+        let path = src_dir.join(file);
+        if let Ok(contents) = fs::read_to_string(&path)
+            && contents.contains("\r\n")
+        {
+            fs::write(&path, contents.replace("\r\n", "\n")).unwrap_or_else(|e| {
+                panic!("failed to normalize line endings in {}: {e}", path.display())
+            });
+        }
+    }
+
+    for (name, patch) in &patches {
+        if !git_apply(src_dir, patch) {
+            panic!(
+                "osquery-sys: patches/{name} does not apply to osquery {OSQUERY_TAG} in {} -- \
+                 refresh it against the pinned tag",
+                src_dir.display()
+            );
+        }
+    }
+    fs::write(&stamp_path, stamp)
+        .unwrap_or_else(|e| panic!("failed to write {}: {e}", stamp_path.display()));
+}
+
+/// Paths a unified diff modifies, from its `+++ b/<path>` headers.
+fn patch_target_files(patch: &str) -> Vec<&str> {
+    patch
+        .lines()
+        .filter_map(|line| line.strip_prefix("+++ b/"))
+        .collect()
+}
+
+/// A `git` command running in `src_dir`. `GIT_CEILING_DIRECTORIES` keeps git
+/// from resolving against an enclosing repository when `src_dir` (e.g. an
+/// `OSQUERY_SYS_SRC_DIR` override) isn't a git checkout itself.
+fn git(src_dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(src_dir);
+    if let Some(parent) = src_dir.parent() {
+        command.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    command
+}
+
+/// Runs `git apply -` in `src_dir` with `patch` on stdin, returning whether
+/// it succeeded.
+fn git_apply(src_dir: &Path, patch: &str) -> bool {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = git(src_dir)
+        .args(["apply", "-"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("failed to spawn git apply: {e}"));
+    child
+        .stdin
+        .take()
+        .expect("git apply stdin")
+        .write_all(patch.as_bytes())
+        .unwrap_or_else(|e| panic!("failed to write patch to git apply: {e}"));
+    child
+        .wait()
+        .unwrap_or_else(|e| panic!("failed to wait for git apply: {e}"))
+        .success()
 }
 
 /// Applies known local patches to the freshly cloned osquery tree, each
@@ -1438,8 +1570,6 @@ fn emit_link_items(items: &[LinkItem]) {
 /// a strictly stronger request (superset of what plain would link), so
 /// forcing every static lib to it here sidesteps the bug.
 ///
-/// Must run after compat_stubs is pushed onto `items`: see
-/// `compile_compat_stubs`'s comment for why it needs a single emission path.
 fn force_whole_archive_workaround(items: &mut [LinkItem]) {
     if env::var("TARGET").as_deref() != Ok("aarch64-unknown-linux-gnu") {
         return;
@@ -2020,8 +2150,7 @@ fn compile_shim(
     if !cfg!(windows) {
         // On Windows the recorded cl.exe path embeds the MSVC toolset
         // version (VC/Tools/MSVC/<ver>/...), which goes stale whenever the
-        // machine's VS install updates; let `cc` auto-detect instead, same
-        // as compile_compat_stubs.
+        // machine's VS install updates; let `cc` auto-detect instead.
         build.compiler(cxx_compiler);
     }
 
@@ -2071,41 +2200,6 @@ fn compile_shim(
     }
 
     build.compile("osquery_embed_shim");
-}
-
-/// Compiles compat_stubs.cpp into its own tiny static archive, separate
-/// from libosquery_embed_shim.a (see that file's doc comment for why),
-/// returning its path so the caller can append it to the link item list
-/// explicitly rather than leave it to Cargo's own (early) placement.
-///
-/// `.cargo_metadata(false)` suppresses `cc::Build`'s own automatic (always
-/// plain) link-lib emission, so this archive has exactly one emission path
-/// (the caller's explicit one) and can safely be forced to `+whole-archive`
-/// -- two emissions with conflicting modifiers is a rustc hard error.
-fn compile_compat_stubs(shim_dir: &Path, cxx_compiler: &Path) -> PathBuf {
-    let mut build = cc::Build::new();
-    build
-        .cpp(true)
-        .file(shim_dir.join("compat_stubs.cpp"))
-        .std("c++17")
-        .cargo_metadata(false);
-    if !cfg!(windows) {
-        // On non-Windows we already resolved the exact compiler CMake used
-        // (matters for ABI consistency, see compile_shim); on Windows,
-        // let `cc` use its own MSVC (cl.exe) auto-detection rather than
-        // pointing at the path harvested from CMakeCache.txt, since that
-        // detection also sets up the MSVC-flavored argument style `cc`
-        // needs internally.
-        build.compiler(cxx_compiler);
-    }
-    build.compile("osquery_embed_compat_stubs");
-
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    if cfg!(windows) {
-        out_dir.join("osquery_embed_compat_stubs.lib")
-    } else {
-        out_dir.join("libosquery_embed_compat_stubs.a")
-    }
 }
 
 /// Parses `CXX_DEFINES`/`CXX_INCLUDES` out of a target's CMake-generated
@@ -2253,7 +2347,7 @@ fn copy_dir_all(src: &Path, dst: &Path) {
 /// that just re-expose `src_dir`'s own real headers under a per-target
 /// path, for CMake's own build organization) and `installed_formulas`
 /// (osquery's own CMake-built OpenSSL headers). Both are build-tree-only
-/// and confirmed, via a real compile of shim.cpp/compat_stubs.cpp with
+/// and confirmed, via a real compile of shim.cpp with
 /// neither present, to be unneeded: `compile_shim`'s own `.include(src_dir)`
 /// call already covers everything the `ns_*` dirs would have symlinked
 /// back to, and neither file includes anything from OpenSSL directly.

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -16,12 +17,8 @@
 #include <thread>
 #include <vector>
 
-#if !defined(_WIN32)
-#include <array>
-#include <signal.h>
-#endif
-
 #include <glog/logging.h>
+#include <osquery/config/config.h>
 #include <osquery/core/flags.h>
 #include <osquery/core/plugins/logger.h>
 #include <osquery/core/sql/query_data.h>
@@ -29,6 +26,7 @@
 #include <osquery/registry/registry_factory.h>
 #include <osquery/sql/sql.h>
 #include <osquery/utils/info/tool_type.h>
+#include <osquery/utils/json/json.h>
 
 // Declared (CLI_FLAG) in osquery/extensions/extensions.cpp; default false.
 // startExtensionManager()/initShellSocket() both check this flag first and
@@ -90,25 +88,41 @@ bool g_owner_shutdown_requested = false;
 // entire lifetime (see osquery/core/system.h), so these must outlive it --
 // static storage duration, not locals of osquery_embed_init.
 //
-// --logger_plugin=rust_bridge selects RustBridgeLoggerPlugin (defined
-// below) as the *only* active logger plugin, so every internal status log
-// (glog's LOG(INFO)/LOG(WARNING)/... calls throughout osquery's own code)
-// gets forwarded through osquery_embed_set_log_callback instead of
-// osquery's default "filesystem" logger plugin, which would otherwise
-// write them to on-disk log files -- another on-disk side effect this
-// embedded, in-process use case doesn't want, same reasoning as
-// --disable_extensions. NOTE: the CLI flag is `logger_plugin`, not
-// `logger` -- "logger" is only the *registry category* name
-// (RegistryFactory::get().getActive("logger") etc.); the actual CLI_FLAG
-// declared in osquery/logger/logger.cpp is `logger_plugin`. Passing
-// `--logger=...` fails at startup with gflags' own
-// "ERROR: unknown command line flag 'logger'".
-int g_argc = 3;
+// Every flag here keeps the embedded runtime from reaching outside the
+// host process:
+// - --embedded: added by patches/0001-init-embedded-mode.patch. No
+//   signal handlers (they'd replace the host's), no ~/.osquery or
+//   predictable /tmp/osquery-<n> home directory, no shell database, and
+//   extensions (and with them the extensions socket) forced off.
+// - --disable_extensions: also set by --embedded; kept so the
+//   no-socket guarantee doesn't hinge on the patch alone.
+// - --flagfile= (empty): any --flagfile argument stops the Initializer
+//   from auto-loading the host's OSQUERY_HOME/osquery.flags.default
+//   (/etc/osquery/ on Linux), which could otherwise point this process at
+//   a TLS config/logger endpoint with the host daemon's enrollment secret.
+// - --config_plugin=rust_bridge: an empty in-memory config (below)
+//   instead of the default filesystem plugin, which would read the host
+//   daemon's /etc/osquery/osquery.conf (options, packs, ATC tables).
+// - --logger_plugin=rust_bridge: status logs go to
+//   osquery_embed_set_log_callback, not on-disk log files. The flag is
+//   `logger_plugin`; "logger" is only the registry category name.
 char g_arg0[] = "osquery_embed";
-char g_arg1[] = "--disable_extensions=true";
-char g_arg2[] = "--logger_plugin=rust_bridge";
-char* g_argv_storage[] = {g_arg0, g_arg1, g_arg2, nullptr};
+char g_arg1[] = "--embedded=true";
+char g_arg2[] = "--disable_extensions=true";
+char g_arg3[] = "--flagfile=";
+char g_arg4[] = "--config_plugin=rust_bridge";
+char g_arg5[] = "--logger_plugin=rust_bridge";
+char* g_argv_storage[] = {
+    g_arg0, g_arg1, g_arg2, g_arg3, g_arg4, g_arg5, nullptr};
+int g_argc = static_cast<int>(std::size(g_argv_storage)) - 1;
 char** g_argv = g_argv_storage;
+
+// Config JSON served by RustBridgeConfigPlugin (see
+// osquery_embed_set_config). Its own mutex, not g_mutex: genConfig runs on
+// the owner thread during Initializer::start(), while osquery_embed_init
+// holds g_mutex.
+std::mutex g_config_mutex;
+std::string g_config = "{}";
 
 // Guarded by std::atomic rather than g_mutex: RustBridgeLoggerPlugin::
 // logStatus (below) reads this from whatever internal osquery thread is
@@ -126,36 +140,44 @@ char* dup_cstr(const std::string& s) {
   return out;
 }
 
-#if !defined(_WIN32)
-// osquery::Initializer's constructor/start() install raw signal()/
-// sigaction() handlers for these signals, unconditionally replacing
-// whatever the host process (e.g. Rust/tokio via signal-hook-registry) had
-// installed -- confirmed both by reading this behavior and documented on
-// the Rust side in osquery::instance.rs. In this embedded, no-dispatcher-
-// loop use case, osquery's own replacement handler is never observed by
-// anything (there's no osquery main loop polling a "shutdown requested"
-// flag), so once it's installed, the host process's own SIGINT/SIGTERM
-// handling silently stops working. Save the host's dispositions before
-// Initializer construction and restore them right after, so this embedded
-// init doesn't leave the host process unable to be signaled.
-constexpr int kGuardedSignals[] = {SIGHUP, SIGINT, SIGTERM, SIGABRT, SIGUSR1};
-
-std::array<struct sigaction, std::size(kGuardedSignals)>
-save_signal_dispositions() {
-  std::array<struct sigaction, std::size(kGuardedSignals)> saved{};
-  for (size_t i = 0; i < std::size(kGuardedSignals); ++i) {
-    sigaction(kGuardedSignals[i], nullptr, &saved[i]);
+// Hands `s` to the caller via the (nullable) out-params. Returns false if
+// the copy couldn't be allocated.
+bool set_out(const std::string& s, char** out_json, size_t* out_len) {
+  char* buf = dup_cstr(s);
+  if (buf == nullptr) {
+    return false;
   }
-  return saved;
+  if (out_json != nullptr) {
+    *out_json = buf;
+  } else {
+    delete[] buf;
+  }
+  if (out_len != nullptr) {
+    *out_len = s.size();
+  }
+  return true;
 }
 
-void restore_signal_dispositions(
-    const std::array<struct sigaction, std::size(kGuardedSignals)>& saved) {
-  for (size_t i = 0; i < std::size(kGuardedSignals); ++i) {
-    sigaction(kGuardedSignals[i], &saved[i], nullptr);
+// Writes `{"error": message}` with real JSON string escaping (osquery's own
+// rapidjson wrapper) -- SQLite messages routinely contain quotes, e.g.
+// `near "SELEC": syntax error`.
+void set_error(const std::string& message, char** out_json, size_t* out_len) {
+  std::string json;
+  try {
+    auto doc = osquery::JSON::newObject();
+    doc.addCopy("error", message);
+    if (!doc.toString(json).ok()) {
+      json.clear();
+    }
+  } catch (...) {
+    json.clear();
   }
+  if (json.empty()) {
+    json = "{\"error\":\"failed to serialize osquery error message\"}";
+  }
+  set_out(json, out_json, out_len);
 }
-#endif // !defined(_WIN32)
+
 
 } // namespace
 
@@ -214,6 +236,20 @@ class RustBridgeLoggerPlugin : public LoggerPlugin {
 
 REGISTER(RustBridgeLoggerPlugin, "logger", "rust_bridge");
 
+// Serves the config set via osquery_embed_set_config (default `{}`), so the
+// embedded runtime never adopts the host osqueryd's on-disk config (see
+// g_argv's comment).
+class RustBridgeConfigPlugin : public ConfigPlugin {
+ public:
+  Status genConfig(std::map<std::string, std::string>& config) override {
+    std::lock_guard<std::mutex> lock(g_config_mutex);
+    config["rust_bridge"] = g_config;
+    return Status::success();
+  }
+};
+
+REGISTER(RustBridgeConfigPlugin, "config", "rust_bridge");
+
 } // namespace osquery
 
 extern "C" int32_t osquery_embed_init(int argc, char** argv) {
@@ -236,11 +272,6 @@ extern "C" int32_t osquery_embed_init(int argc, char** argv) {
 
   g_owner_thread = std::thread([&init_result_promise]() {
     int32_t result_code = OSQUERY_EMBED_OK;
-#if !defined(_WIN32)
-    // See kGuardedSignals' own doc comment: Initializer construction/start()
-    // below is about to hijack the host process's signal handlers.
-    auto saved_signals = save_signal_dispositions();
-#endif
     try {
       // Belt-and-suspenders #1: set before construction, in case anything
       // during construction (before flag parsing) reads it.
@@ -289,13 +320,6 @@ extern "C" int32_t osquery_embed_init(int argc, char** argv) {
       result_code = OSQUERY_EMBED_UNKNOWN;
     }
 
-#if !defined(_WIN32)
-    // Undo whatever signal handlers Initializer construction/start() just
-    // installed, regardless of success/failure -- a partially-constructed
-    // Initializer may still have installed them before an exception unwound.
-    restore_signal_dispositions(saved_signals);
-#endif
-
     init_result_promise.set_value(result_code);
 
     if (result_code != OSQUERY_EMBED_OK) {
@@ -315,6 +339,13 @@ extern "C" int32_t osquery_embed_init(int argc, char** argv) {
       // Nothing more this thread can do about a failed shutdown; let it
       // exit regardless so osquery_embed_shutdown's join() doesn't hang.
     }
+    // shutdown() stopped all services, closed the database and freed
+    // gflags' storage (ShutDownCommandLineFlags) -- the runtime is unusable
+    // from here on. Dropping the Initializer makes osquery_embed_query
+    // return NOT_INITIALIZED instead of running against freed state.
+    // Safe without g_mutex: osquery_embed_shutdown holds it while joining
+    // this thread.
+    g_initializer.reset();
   });
 
   auto code = init_result_future.get();
@@ -385,39 +416,143 @@ extern "C" int32_t osquery_embed_query(const char* sql,
     std::string sql_str(sql, sql_len);
     osquery::QueryData results;
     auto status = osquery::query(sql_str, results);
-
     if (!status.ok()) {
-      std::string err = "{\"error\":\"" + status.getMessage() + "\"}";
-      char* buf = dup_cstr(err);
-      if (buf != nullptr) {
-        if (out_json != nullptr) {
-          *out_json = buf;
-        }
-        if (out_len != nullptr) {
-          *out_len = err.size();
-        }
-      }
+      set_error(status.getMessage(), out_json, out_len);
       return OSQUERY_EMBED_QUERY_FAILED;
     }
 
     std::string json;
     auto json_status = osquery::serializeQueryDataJSON(results, json);
     if (!json_status.ok()) {
+      set_error("failed to serialize query results: " +
+                    json_status.getMessage(),
+                out_json,
+                out_len);
       return OSQUERY_EMBED_EXCEPTION;
     }
 
-    char* buf = dup_cstr(json);
-    if (buf == nullptr) {
-      return OSQUERY_EMBED_UNKNOWN;
+    return set_out(json, out_json, out_len) ? OSQUERY_EMBED_OK
+                                            : OSQUERY_EMBED_UNKNOWN;
+  } catch (const std::exception& e) {
+    // Table generators can throw (e.g. std::future_error); keep the message
+    // instead of collapsing it into a bare status code.
+    set_error(e.what(), out_json, out_len);
+    return OSQUERY_EMBED_EXCEPTION;
+  } catch (...) {
+    return OSQUERY_EMBED_UNKNOWN;
+  }
+}
+
+extern "C" int32_t osquery_embed_set_config(const char* json,
+                                            size_t json_len,
+                                            char** out_json,
+                                            size_t* out_len) {
+  if (out_json != nullptr) {
+    *out_json = nullptr;
+  }
+  if (out_len != nullptr) {
+    *out_len = 0;
+  }
+
+  // Serializes against init/query/shutdown: osquery's config update touches
+  // the same registries and SQL state queries use.
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_shutdown_called) {
+    return OSQUERY_EMBED_NOT_INITIALIZED;
+  }
+
+  try {
+    std::string config(json, json_len);
+
+    if (g_initializer == nullptr) {
+      // Not started yet: validate the way Config::update will parse it.
+      auto stripped = config;
+      osquery::stripConfigComments(stripped);
+      auto doc = osquery::JSON::newObject();
+      if (!doc.fromString(stripped).ok() || !doc.doc().IsObject()) {
+        set_error("config is not a valid JSON object", out_json, out_len);
+        return OSQUERY_EMBED_INVALID_CONFIG;
+      }
+    } else {
+      auto status = osquery::Config::get().update({{"rust_bridge", config}});
+      // Code 2: identical to the config already applied.
+      if (!status.ok() && status.getCode() != 2) {
+        set_error(status.getMessage(), out_json, out_len);
+        return OSQUERY_EMBED_INVALID_CONFIG;
+      }
     }
-    if (out_json != nullptr) {
-      *out_json = buf;
+
+    std::lock_guard<std::mutex> config_lock(g_config_mutex);
+    g_config = std::move(config);
+    return OSQUERY_EMBED_OK;
+  } catch (const std::exception& e) {
+    set_error(e.what(), out_json, out_len);
+    return OSQUERY_EMBED_EXCEPTION;
+  } catch (...) {
+    return OSQUERY_EMBED_UNKNOWN;
+  }
+}
+
+extern "C" int32_t osquery_embed_set_flag(const char* name,
+                                          size_t name_len,
+                                          const char* value,
+                                          size_t value_len,
+                                          char** out_json,
+                                          size_t* out_len) {
+  if (out_json != nullptr) {
+    *out_json = nullptr;
+  }
+  if (out_len != nullptr) {
+    *out_len = 0;
+  }
+
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_init_called) {
+    return OSQUERY_EMBED_ALREADY_INITIALIZED;
+  }
+
+  try {
+    std::string flag(name, name_len);
+    std::string val(value, value_len);
+
+    // Flags that keep the runtime embedded/isolated (see g_argv) or change
+    // the tool type. g_argv would override most of them anyway; rejecting
+    // gives the caller an error instead of a silently ignored value.
+    static const char* const kReserved[] = {"embedded",
+                                            "disable_extensions",
+                                            "config_plugin",
+                                            "logger_plugin",
+                                            "S",
+                                            "D",
+                                            "daemonize"};
+    for (const auto* reserved : kReserved) {
+      if (flag == reserved) {
+        set_error("flag '" + flag + "' is reserved by the embedded runtime",
+                  out_json,
+                  out_len);
+        return OSQUERY_EMBED_INVALID_FLAG;
+      }
     }
-    if (out_len != nullptr) {
-      *out_len = json.size();
+
+    // Only osquery's own flags: gflags/glog built-ins such as --help or
+    // --version make ParseCommandLineFlags print and exit() the process.
+    if (osquery::Flag::flags().count(flag) == 0) {
+      set_error("'" + flag + "' is not an osquery flag", out_json, out_len);
+      return OSQUERY_EMBED_INVALID_FLAG;
+    }
+
+    // Straight to gflags rather than Flag::updateValue, which ignores a
+    // value that doesn't parse for the flag's type. Returns "" on failure.
+    if (GFLAGS_NAMESPACE::SetCommandLineOption(flag.c_str(), val.c_str())
+            .empty()) {
+      set_error("invalid value '" + val + "' for flag '" + flag + "'",
+                out_json,
+                out_len);
+      return OSQUERY_EMBED_INVALID_FLAG;
     }
     return OSQUERY_EMBED_OK;
-  } catch (const std::exception&) {
+  } catch (const std::exception& e) {
+    set_error(e.what(), out_json, out_len);
     return OSQUERY_EMBED_EXCEPTION;
   } catch (...) {
     return OSQUERY_EMBED_UNKNOWN;
